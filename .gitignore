@@ -1,0 +1,25 @@
+# Build outputs & binaries
+bin/
+obj/
+dist/
+*.exe
+*.dll
+*.pdb
+*.deps.json
+*.runtimeconfig.json
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+
+# Runtime data & logs
+*.log
+*.log.old
+*.tmp
+config.json
+recovery-snapshot.json
+ai-cli-update-state.json
+downloads/
