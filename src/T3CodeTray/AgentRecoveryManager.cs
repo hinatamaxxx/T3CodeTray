@@ -20,8 +20,7 @@ public sealed record RecoveryResult(int Candidates, int Resumed, IReadOnlyList<s
 /// </summary>
 public sealed class AgentRecoveryManager
 {
-    public const string ResumeMessage =
-        "T3 Code の再起動により前回の処理が中断されました。直前の作業状況（サブエージェントや変更ファイルを含む）を確認し、続きから自動で再開してください。";
+    public static string ResumeMessage => Strings.AgentResumePrompt;
 
     public static readonly TimeSpan DefaultSnapshotLifetime = TimeSpan.FromMinutes(30);
 

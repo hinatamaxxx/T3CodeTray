@@ -97,6 +97,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         _logger = logger;
         _config = AppConfig.Load();
+        Strings.SetLanguage(_config.Language);
         _windowTracker = new WindowTracker();
         _backoff = new CrashBackoffTracker(_config.CrashLoopMaxRestarts, _config.CrashLoopWindowSeconds);
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
@@ -240,34 +241,42 @@ public sealed class TrayApplicationContext : ApplicationContext
             new(CmdStatus, statusText, Enabled: false),
             NativeMenuItemSpec.Separator,
             new(CmdToggleWindow, toggleText, Enabled: !_applyingUpdate, IsDefault: true),
-            new(CmdRestartT3, "T3 Code を再起動", Enabled: !_applyingUpdate),
+            new(CmdRestartT3, Strings.T("T3 Code を再起動", "Restart T3 Code"), Enabled: !_applyingUpdate),
             NativeMenuItemSpec.Separator,
-            new(CmdStartInTray, "通知領域で起動する", Checked: _config.StartInTray),
-            new(CmdAutostart, "Windows ログイン時に自動起動", Checked: autostartEnabled),
-            new(CmdCloseToTray, "× ボタンで閉じずにトレイへ格納", Checked: _config.CloseToTray),
-            new(CmdAutoRestart, "クラッシュ時に自動再起動", Checked: _config.AutoRestartOnCrash),
-            new(CmdAutoUpdateT3, "T3 Code を自動アップデート（待機時に適用）", Checked: _config.AutoUpdateT3Code),
-            new(CmdAutoResumeAgents, "再起動時に中断エージェントを自動復旧", Checked: _config.AutoResumeInterruptedAgents),
-            new(CmdAutoUpdateAiClis, "AI CLI（Claude/Codex/agy/Grok）を自動更新", Checked: _config.AutoUpdateAiClis),
+            new(CmdStartInTray, Strings.T("通知領域で起動する", "Start hidden in tray"), Checked: _config.StartInTray),
+            new(CmdAutostart, Strings.T("Windows ログイン時に自動起動", "Launch at Windows sign-in"), Checked: autostartEnabled),
+            new(CmdCloseToTray, Strings.T("× ボタンで閉じずにトレイへ格納", "Close button minimizes to tray"), Checked: _config.CloseToTray),
+            new(CmdAutoRestart, Strings.T("クラッシュ時に自動再起動", "Auto-restart on crash"), Checked: _config.AutoRestartOnCrash),
+            new(CmdAutoUpdateT3, Strings.T("T3 Code を自動アップデート（待機時に適用）", "Auto-update T3 Code (apply when idle)"), Checked: _config.AutoUpdateT3Code),
+            new(CmdAutoResumeAgents, Strings.T("再起動時に中断エージェントを自動復旧", "Auto-resume interrupted agents on restart"), Checked: _config.AutoResumeInterruptedAgents),
+            new(CmdAutoUpdateAiClis, Strings.T("AI CLI（Claude/Codex/agy/Grok）を自動更新", "Auto-update AI CLIs (Claude/Codex/agy/Grok)"), Checked: _config.AutoUpdateAiClis),
             NativeMenuItemSpec.Separator,
-            new(CmdCheckT3Update, _t3Updater.IsChecking ? "T3 Code のアップデートを確認中..." : "T3 Code のアップデートを確認",
+            new(CmdCheckT3Update,
+                _t3Updater.IsChecking
+                    ? Strings.T("T3 Code のアップデートを確認中...", "Checking for T3 Code updates...")
+                    : Strings.T("T3 Code のアップデートを確認", "Check for T3 Code updates"),
                 Enabled: !_t3Updater.IsChecking && !_applyingUpdate),
         };
         if (showApplyNow)
         {
-            items.Add(new(CmdApplyPendingUpdate, $"待機中のアップデート（{ready!.Version}）を今すぐ適用...（作業中スレッドは自動復旧）"));
+            items.Add(new(CmdApplyPendingUpdate, Strings.T(
+                $"待機中のアップデート（{ready!.Version}）を今すぐ適用...（作業中スレッドは自動復旧）",
+                $"Apply pending update ({ready!.Version}) now... (active threads auto-resume)")));
         }
         items.AddRange(new[]
         {
-            new NativeMenuItemSpec(CmdUpdateAiClisNow, _aiCliRunning ? "AI CLI を更新中..." : "AI CLI を今すぐ確認・更新",
+            new NativeMenuItemSpec(CmdUpdateAiClisNow,
+                _aiCliRunning
+                    ? Strings.T("AI CLI を更新中...", "Updating AI CLIs...")
+                    : Strings.T("AI CLI を今すぐ確認・更新", "Check & update AI CLIs now"),
                 Enabled: !_aiCliRunning && !_applyingUpdate),
             NativeMenuItemSpec.Separator,
-            new(CmdOpenLog, "ログを開く"),
-            new(CmdOpenDataDir, "設定フォルダを開く"),
-            new(CmdUninstall, "アンインストール...", Enabled: !_applyingUpdate),
+            new(CmdOpenLog, Strings.T("ログを開く", "Open log file")),
+            new(CmdOpenDataDir, Strings.T("設定フォルダを開く", "Open data folder")),
+            new(CmdUninstall, Strings.T("アンインストール...", "Uninstall..."), Enabled: !_applyingUpdate),
             NativeMenuItemSpec.Separator,
-            new(CmdExitTrayOnly, "トレイのみ終了（T3 Code は維持）", Enabled: !_applyingUpdate),
-            new(CmdQuitAll, "T3 Code とトレイを完全終了", Enabled: !_applyingUpdate)
+            new(CmdExitTrayOnly, Strings.T("トレイのみ終了（T3 Code は維持）", "Exit tray helper only (keep T3 Code)"), Enabled: !_applyingUpdate),
+            new(CmdQuitAll, Strings.T("T3 Code とトレイを完全終了", "Quit T3 Code and tray"), Enabled: !_applyingUpdate)
         });
 
         uint cmd = _nativeMenuHost.ShowAtCursor(items);
@@ -354,10 +363,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         var result = MessageBox.Show(
-            "T3 Code Tray をアンインストールしますか？\n\n" +
-            "・自動起動登録、スタートメニュー、T3CodeTray の設定ファイルとログを削除します。\n" +
-            "・T3 Code 本体および T3 Code の設定データには一切影響しません。",
-            "T3 Code Tray のアンインストール",
+            Strings.UninstallConfirmBody,
+            Strings.UninstallConfirmTitle,
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
@@ -396,8 +403,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         // cannot hold T3CodeTray.exe locked past the cleanup timer; also disable logging so ProcessExit
         // never recreates tray.log inside the deleted directory.
         MessageBox.Show(
-            "T3 Code Tray をアンインストールしました。\nT3 Code 本体はそのままご利用いただけます。",
-            "T3 Code Tray のアンインストール",
+            Strings.UninstallCompleteBody,
+            Strings.UninstallConfirmTitle,
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
 
@@ -537,8 +544,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             UpdateStatus(SupervisorState.Stopped);
             _notifyIcon.ShowBalloonTip(
                 4000,
-                "T3 Code が見つかりません",
-                "T3 Code の実行ファイルを検出できませんでした。インストール状態を確認してください。",
+                Strings.T("T3 Code が見つかりません", "T3 Code not found"),
+                Strings.T(
+                    "T3 Code の実行ファイルを検出できませんでした。インストール状態を確認してください。",
+                    "Could not locate the T3 Code executable. Please verify your installation."),
                 ToolTipIcon.Warning);
             return;
         }
@@ -786,8 +795,10 @@ public sealed class TrayApplicationContext : ApplicationContext
                 UpdateStatus(SupervisorState.PausedCrashLoop);
                 _notifyIcon.ShowBalloonTip(
                     5000,
-                    "T3 Code の自動再起動を一時停止しました",
-                    "短時間に繰り返し終了したため保護機能を働かせました。トレイメニューから手動で再起動してください。",
+                    Strings.T("T3 Code の自動再起動を一時停止しました", "T3 Code auto-restart paused"),
+                    Strings.T(
+                        "短時間に繰り返し終了したため保護機能を働かせました。トレイメニューから手動で再起動してください。",
+                        "T3 Code exited repeatedly in a short window. Restart it manually from the tray menu."),
                     ToolTipIcon.Warning);
                 return;
             }
@@ -825,10 +836,10 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             _notifyIcon.ShowBalloonTip(
                 3000,
-                "T3 Code を自動再起動しました",
+                Strings.T("T3 Code を自動再起動しました", "T3 Code restarted automatically"),
                 restartHidden
-                    ? "終了を検知したため通知領域で再起動しました。"
-                    : "終了を検知したため自動で再起動しました。",
+                    ? Strings.T("終了を検知したため通知領域で再起動しました。", "Unexpected exit detected; relaunched hidden in the tray.")
+                    : Strings.T("終了を検知したため自動で再起動しました。", "Unexpected exit detected; relaunched automatically."),
                 ToolTipIcon.Info);
         }
     }
@@ -852,13 +863,13 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private static (string statusText, string toggleText) GetStateLabels(SupervisorState state) => state switch
     {
-        SupervisorState.RunningVisible => ("状態: 実行中", "T3 Code をトレイへ隠す"),
-        SupervisorState.RunningHidden => ("状態: 実行中（トレイ格納中）", "T3 Code を表示"),
-        SupervisorState.Updating => ("状態: アップデート中...", "T3 Code を表示"),
-        SupervisorState.RestartScheduled => ("状態: 再起動待機中...", "T3 Code を起動"),
-        SupervisorState.PausedCrashLoop => ("状態: 自動再起動一時停止（連続終了検知）", "T3 Code を起動"),
-        SupervisorState.ApplyingUpdate => ("状態: アップデート適用中...", "T3 Code を表示"),
-        _ => ("状態: 停止中", "T3 Code を起動")
+        SupervisorState.RunningVisible => (Strings.T("状態: 実行中", "Status: Running"), Strings.T("T3 Code をトレイへ隠す", "Hide T3 Code to tray")),
+        SupervisorState.RunningHidden => (Strings.T("状態: 実行中（トレイ格納中）", "Status: Running (in tray)"), Strings.T("T3 Code を表示", "Show T3 Code")),
+        SupervisorState.Updating => (Strings.T("状態: アップデート中...", "Status: Updating..."), Strings.T("T3 Code を表示", "Show T3 Code")),
+        SupervisorState.RestartScheduled => (Strings.T("状態: 再起動待機中...", "Status: Restart scheduled..."), Strings.T("T3 Code を起動", "Launch T3 Code")),
+        SupervisorState.PausedCrashLoop => (Strings.T("状態: 自動再起動一時停止（連続終了検知）", "Status: Auto-restart paused (crash loop)"), Strings.T("T3 Code を起動", "Launch T3 Code")),
+        SupervisorState.ApplyingUpdate => (Strings.T("状態: アップデート適用中...", "Status: Applying update..."), Strings.T("T3 Code を表示", "Show T3 Code")),
+        _ => (Strings.T("状態: 停止中", "Status: Stopped"), Strings.T("T3 Code を起動", "Launch T3 Code"))
     };
 
     private void UpdateStatus(SupervisorState state)
@@ -866,13 +877,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         _state = state;
         var tooltip = state switch
         {
-            SupervisorState.RunningVisible => "T3 Code Tray — 実行中",
-            SupervisorState.RunningHidden => "T3 Code Tray — トレイ格納中",
-            SupervisorState.Updating => "T3 Code Tray — アップデート中",
-            SupervisorState.RestartScheduled => "T3 Code Tray — 再起動待機中",
-            SupervisorState.PausedCrashLoop => "T3 Code Tray — 再起動一時停止",
-            SupervisorState.ApplyingUpdate => "T3 Code Tray — アップデート適用中",
-            _ => "T3 Code Tray — 停止中"
+            SupervisorState.RunningVisible => Strings.T("T3 Code Tray — 実行中", "T3 Code Tray — Running"),
+            SupervisorState.RunningHidden => Strings.T("T3 Code Tray — トレイ格納中", "T3 Code Tray — Hidden in tray"),
+            SupervisorState.Updating => Strings.T("T3 Code Tray — アップデート中", "T3 Code Tray — Updating"),
+            SupervisorState.RestartScheduled => Strings.T("T3 Code Tray — 再起動待機中", "T3 Code Tray — Restarting"),
+            SupervisorState.PausedCrashLoop => Strings.T("T3 Code Tray — 再起動一時停止", "T3 Code Tray — Restart paused"),
+            SupervisorState.ApplyingUpdate => Strings.T("T3 Code Tray — アップデート適用中", "T3 Code Tray — Applying update"),
+            _ => Strings.T("T3 Code Tray — 停止中", "T3 Code Tray — Stopped")
         };
 
         var trimmed = tooltip.Length > 63 ? tooltip[..63] : tooltip;
@@ -892,13 +903,15 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (_applyingUpdate || _state == SupervisorState.ApplyingUpdate)
         {
-            return "状態: アップデート適用中...";
+            return Strings.T("状態: アップデート適用中...", "Status: Applying update...");
         }
 
         if (_aiCliRunning)
         {
             var target = _aiCliUpdater.CurrentTarget;
-            return target is null ? "状態: AI CLI 更新中..." : $"状態: AI CLI 更新中...（{target}）";
+            return target is null
+                ? Strings.T("状態: AI CLI 更新中...", "Status: Updating AI CLIs...")
+                : Strings.T($"状態: AI CLI 更新中...（{target}）", $"Status: Updating AI CLI ({target})...");
         }
 
         var (baseText, _) = GetStateLabels(_state);
@@ -913,16 +926,16 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             if (activity.HasActiveWork)
             {
-                return $"状態: アプデ待機中 ({ready.Version} / 作業中)";
+                return Strings.T($"状態: アプデ待機中 ({ready.Version} / 作業中)", $"Status: Update pending ({ready.Version} / busy)");
             }
 
             var block = GetCurrentUserBlockReason(_lastUserActivity);
             return block switch
             {
-                AutoUpdateBlockReason.VoiceRecording => $"状態: アプデ待機中 ({ready.Version} / 音声入力中)",
-                AutoUpdateBlockReason.AudioQueryFailed => $"状態: アプデ待機中 ({ready.Version} / 音声確認待ち)",
-                AutoUpdateBlockReason.T3ForegroundActive or AutoUpdateBlockReason.T3RecentlyFocused => $"状態: アプデ待機中 ({ready.Version} / 操作中)",
-                _ => $"状態: アプデ待機中 ({ready.Version})"
+                AutoUpdateBlockReason.VoiceRecording => Strings.T($"状態: アプデ待機中 ({ready.Version} / 音声入力中)", $"Status: Update pending ({ready.Version} / recording)"),
+                AutoUpdateBlockReason.AudioQueryFailed => Strings.T($"状態: アプデ待機中 ({ready.Version} / 音声確認待ち)", $"Status: Update pending ({ready.Version} / audio check)"),
+                AutoUpdateBlockReason.T3ForegroundActive or AutoUpdateBlockReason.T3RecentlyFocused => Strings.T($"状態: アプデ待機中 ({ready.Version} / 操作中)", $"Status: Update pending ({ready.Version} / active)"),
+                _ => Strings.T($"状態: アプデ待機中 ({ready.Version})", $"Status: Update pending ({ready.Version})")
             };
         }
 
@@ -931,13 +944,13 @@ public sealed class TrayApplicationContext : ApplicationContext
             int threads = activity.ActiveTopLevelThreadIds.Count;
             int subagents = activity.ActiveSubagentCount;
             var parts = new List<string>();
-            if (threads > 0) parts.Add($"作業中スレッド {threads}");
-            if (subagents > 0) parts.Add($"サブエージェント {subagents}");
-            if (activity.ActiveWorkflowCount > 0) parts.Add($"ワークフロー {activity.ActiveWorkflowCount}");
-            if (parts.Count == 0 && activity.ActiveAuxWorkCount > 0) parts.Add("エージェント処理中");
+            if (threads > 0) parts.Add(Strings.T($"作業中スレッド {threads}", $"{threads} thread(s)"));
+            if (subagents > 0) parts.Add(Strings.T($"サブエージェント {subagents}", $"{subagents} subagent(s)"));
+            if (activity.ActiveWorkflowCount > 0) parts.Add(Strings.T($"ワークフロー {activity.ActiveWorkflowCount}", $"{activity.ActiveWorkflowCount} workflow(s)"));
+            if (parts.Count == 0 && activity.ActiveAuxWorkCount > 0) parts.Add(Strings.T("エージェント処理中", "agent active"));
             if (parts.Count > 0)
             {
-                return $"状態: 実行中（{string.Join(" / ", parts)}）";
+                return Strings.T($"状態: 実行中（{string.Join(" / ", parts)}）", $"Status: Running ({string.Join(" / ", parts)})");
             }
         }
 
@@ -1143,28 +1156,42 @@ public sealed class TrayApplicationContext : ApplicationContext
                 string body;
                 if (!_config.AutoUpdateT3Code)
                 {
-                    body = $"{ready.Version} をダウンロード済みです。トレイメニューの「待機中のアップデートを今すぐ適用...」から適用できます。";
+                    body = Strings.T(
+                        $"{ready.Version} をダウンロード済みです。トレイメニューの「待機中のアップデート（{ready.Version}）を今すぐ適用...」から適用できます。",
+                        $"{ready.Version} is downloaded. Use 'Apply pending update ({ready.Version}) now...' in the tray menu to install it.");
                 }
                 else
                 {
                     body = busy
-                        ? $"{ready.Version} をダウンロード済みです。作業中のスレッドが終わり次第、自動で適用します。"
-                        : $"{ready.Version} をダウンロード済みです。T3 Code が待機状態になると自動で適用します。";
+                        ? Strings.T(
+                            $"{ready.Version} をダウンロード済みです。作業中のスレッドが終わり次第、自動で適用します。",
+                            $"{ready.Version} is downloaded. It will install automatically once active work finishes.")
+                        : Strings.T(
+                            $"{ready.Version} をダウンロード済みです。T3 Code が待機状態になると自動で適用します。",
+                            $"{ready.Version} is downloaded. It will install automatically once T3 Code is idle.");
                 }
                 _notifyIcon.ShowBalloonTip(
                     5000,
-                    "T3 Code のアップデートを準備しました",
+                    Strings.T("T3 Code のアップデートを準備しました", "T3 Code update ready"),
                     body,
                     ToolTipIcon.Info);
             }
             else if (_t3Updater.LastError is not null)
             {
-                _notifyIcon.ShowBalloonTip(5000, "T3 Code のアップデート確認に失敗しました", _t3Updater.LastError, ToolTipIcon.Warning);
+                _notifyIcon.ShowBalloonTip(
+                    5000,
+                    Strings.T("T3 Code のアップデート確認に失敗しました", "T3 Code update check failed"),
+                    _t3Updater.LastError,
+                    ToolTipIcon.Warning);
             }
             else
             {
-                var current = _t3Updater.GetInstalledVersion(exe) ?? "不明";
-                _notifyIcon.ShowBalloonTip(4000, "T3 Code は最新です", $"現在のバージョン: {current}", ToolTipIcon.Info);
+                var current = _t3Updater.GetInstalledVersion(exe) ?? Strings.T("不明", "unknown");
+                _notifyIcon.ShowBalloonTip(
+                    4000,
+                    Strings.T("T3 Code は最新です", "T3 Code is up to date"),
+                    Strings.T($"現在のバージョン: {current}", $"Current version: {current}"),
+                    ToolTipIcon.Info);
             }
         }
         catch (OperationCanceledException)
@@ -1187,17 +1214,26 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         var activity = _lastActivity;
         string workText = activity.QuerySucceeded
-            ? $"作業中スレッド {activity.ActiveTopLevelThreadIds.Count} / サブエージェント {activity.ActiveSubagentCount}"
-            : "作業状況を確認できませんでした";
+            ? Strings.T(
+                $"作業中スレッド {activity.ActiveTopLevelThreadIds.Count} / サブエージェント {activity.ActiveSubagentCount}",
+                $"{activity.ActiveTopLevelThreadIds.Count} active thread(s) / {activity.ActiveSubagentCount} subagent(s)")
+            : Strings.T("作業状況を確認できませんでした", "Could not verify active work");
 
         var result = MessageBox.Show(
-            $"T3 Code {ready.Version} を今すぐ適用しますか？\n\n" +
-            $"現在の状況: {workText}\n\n" +
-            "・T3 Code を一度終了してアップデートし、自動で再起動します。\n" +
-            (_config.AutoResumeInterruptedAgents
-                ? "・中断された作業中スレッドには、再起動後に続きを再開するよう自動でメッセージを送ります。"
-                : "・「再起動時に中断エージェントを自動復旧」が OFF のため、中断した作業は自動で再開されません。"),
-            "T3 Code のアップデート",
+            Strings.T(
+                $"T3 Code {ready.Version} を今すぐ適用しますか？\n\n" +
+                $"現在の状況: {workText}\n\n" +
+                "・T3 Code を一度終了してアップデートし、自動で再起動します。\n" +
+                (_config.AutoResumeInterruptedAgents
+                    ? "・中断された作業中スレッドには、再起動後に続きを再開するよう自動でメッセージを送ります。"
+                    : "・「再起動時に中断エージェントを自動復旧」が OFF のため、中断した作業は自動で再開されません。"),
+                $"Apply T3 Code {ready.Version} now?\n\n" +
+                $"Current status: {workText}\n\n" +
+                "- T3 Code will close, install the update, and relaunch automatically.\n" +
+                (_config.AutoResumeInterruptedAgents
+                    ? "- Interrupted active threads will automatically receive a resume prompt after restart."
+                    : "- 'Auto-resume interrupted agents' is OFF, so interrupted work will not be resumed automatically.")),
+            Strings.T("T3 Code のアップデート", "Update T3 Code"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
@@ -1323,7 +1359,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                 if (_windowTracker.IsT3Running())
                 {
                     blockAutoRetry = !forced;
-                    message = "T3 Code が 20 秒以内に終了しなかったため、アップデートを中止しました。";
+                    message = Strings.T(
+                        "T3 Code が 20 秒以内に終了しなかったため、アップデートを中止しました。",
+                        "T3 Code did not exit within 20 seconds; update aborted.");
                     _logger.Warn(message);
                     return;
                 }
@@ -1346,7 +1384,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             else if (_windowTracker.IsT3Running())
             {
                 // Guard against T3 Code being relaunched (still on the old version) before NSIS runs.
-                message = "インストーラー実行前に T3 Code が再起動されたため、アップデートを中止しました。";
+                message = Strings.T(
+                    "インストーラー実行前に T3 Code が再起動されたため、アップデートを中止しました。",
+                    "T3 Code was relaunched before the installer ran; update aborted.");
                 _logger.Warn(message);
                 return;
             }
@@ -1373,7 +1413,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                     {
                         success = false;
                         blockAutoRetry = !forced;
-                        message = $"インストーラーは完了しましたが、バージョンが {ready.Version} に更新されませんでした（現在: {installedAfter ?? "不明"}）。";
+                        message = Strings.T(
+                            $"インストーラーは完了しましたが、バージョンが {ready.Version} に更新されませんでした（現在: {installedAfter ?? "不明"}）。",
+                            $"Installer finished, but the installed version did not update to {ready.Version} (current: {installedAfter ?? "unknown"}).");
                         _logger.Warn(message);
                     }
                 }
@@ -1426,13 +1468,19 @@ public sealed class TrayApplicationContext : ApplicationContext
                     {
                         _notifyIcon.ShowBalloonTip(
                             5000,
-                            "T3 Code をアップデートしました",
-                            $"T3 Code を {ready.Version} に自動アップデートしました",
+                            Strings.T("T3 Code をアップデートしました", "T3 Code updated"),
+                            Strings.T(
+                                $"T3 Code を {ready.Version} に自動アップデートしました",
+                                $"Updated T3 Code to {ready.Version}."),
                             ToolTipIcon.Info);
                     }
                     else if (!string.IsNullOrEmpty(message))
                     {
-                        _notifyIcon.ShowBalloonTip(5000, "T3 Code のアップデートを適用できませんでした", message, ToolTipIcon.Warning);
+                        _notifyIcon.ShowBalloonTip(
+                            5000,
+                            Strings.T("T3 Code のアップデートを適用できませんでした", "Could not apply T3 Code update"),
+                            message,
+                            ToolTipIcon.Warning);
                     }
                 }
             }
@@ -1474,8 +1522,10 @@ public sealed class TrayApplicationContext : ApplicationContext
                 {
                     _notifyIcon.ShowBalloonTip(
                         5000,
-                        "中断したエージェントを再開しました",
-                        $"中断されていた {result.Resumed} 件のスレッドに続きの再開を依頼しました。",
+                        Strings.T("中断したエージェントを再開しました", "Resumed interrupted agents"),
+                        Strings.T(
+                            $"中断されていた {result.Resumed} 件のスレッドに続きの再開を依頼しました。",
+                            $"Sent resume requests to {result.Resumed} interrupted thread(s)."),
                         ToolTipIcon.Info);
                 }
             }, null);
@@ -1493,8 +1543,10 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             _notifyIcon.ShowBalloonTip(
                 4000,
-                "AI CLI の更新を延期しました",
-                "T3 Code で作業中のスレッドやサブエージェントがあるため、終わってから更新します。",
+                Strings.T("AI CLI の更新を延期しました", "AI CLI update deferred"),
+                Strings.T(
+                    "T3 Code で作業中のスレッドやサブエージェントがあるため、終わってから更新します。",
+                    "T3 Code has active threads or subagents. Updates will run once work finishes."),
                 ToolTipIcon.Info);
             return;
         }
@@ -1512,7 +1564,11 @@ public sealed class TrayApplicationContext : ApplicationContext
             {
                 var lines = summary.Results.Where(r => r.VersionChanged)
                     .Select(r => $"{r.Target}: {r.VersionBefore} → {r.VersionAfter}");
-                _notifyIcon.ShowBalloonTip(5000, "AI CLI を更新しました", string.Join("\n", lines), ToolTipIcon.Info);
+                _notifyIcon.ShowBalloonTip(
+                    5000,
+                    Strings.T("AI CLI を更新しました", "AI CLIs updated"),
+                    string.Join("\n", lines),
+                    ToolTipIcon.Info);
             }
             else if (force && summary.Ran)
             {
@@ -1520,15 +1576,25 @@ public sealed class TrayApplicationContext : ApplicationContext
                 var failed = installed.Where(r => !r.Succeeded).Select(r => r.Target).ToList();
                 _notifyIcon.ShowBalloonTip(
                     4000,
-                    "AI CLI の確認が完了しました",
+                    Strings.T("AI CLI の確認が完了しました", "AI CLI check complete"),
                     failed.Count > 0
-                        ? $"最新、または更新に失敗: {string.Join(", ", failed)}（詳細はログ）"
-                        : $"すべて最新です（{string.Join(", ", installed.Select(r => $"{r.Target} {r.VersionAfter}"))}）",
+                        ? Strings.T(
+                            $"最新、または更新に失敗: {string.Join(", ", failed)}（詳細はログ）",
+                            $"Up to date, or failed to update: {string.Join(", ", failed)} (see log)")
+                        : Strings.T(
+                            $"すべて最新です（{string.Join(", ", installed.Select(r => $"{r.Target} {r.VersionAfter}"))}）",
+                            $"All up to date ({string.Join(", ", installed.Select(r => $"{r.Target} {r.VersionAfter}"))})"),
                     ToolTipIcon.Info);
             }
             else if (force && !summary.Ran)
             {
-                _notifyIcon.ShowBalloonTip(4000, "AI CLI の更新を延期しました", "T3 Code が作業中のため、終わってから更新します。", ToolTipIcon.Info);
+                _notifyIcon.ShowBalloonTip(
+                    4000,
+                    Strings.T("AI CLI の更新を延期しました", "AI CLI update deferred"),
+                    Strings.T(
+                        "T3 Code が作業中のため、終わってから更新します。",
+                        "T3 Code is currently busy. Updates will run once it is idle."),
+                    ToolTipIcon.Info);
             }
         }
         catch (OperationCanceledException)

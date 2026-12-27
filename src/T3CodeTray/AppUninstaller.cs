@@ -22,10 +22,8 @@ public static class AppUninstaller
         if (!silent)
         {
             var result = MessageBox.Show(
-                "T3 Code Tray をアンインストールしますか？\n\n" +
-                "・自動起動登録、スタートメニュー、T3CodeTray の設定ファイルとログを削除します。\n" +
-                "・T3 Code 本体および T3 Code の設定データには一切影響しません。",
-                "T3 Code Tray のアンインストール",
+                Strings.UninstallConfirmBody,
+                Strings.UninstallConfirmTitle,
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2);
@@ -75,8 +73,8 @@ public static class AppUninstaller
         if (!silent)
         {
             MessageBox.Show(
-                "T3 Code Tray をアンインストールしました。\nT3 Code 本体はそのままご利用いただけます。",
-                "T3 Code Tray のアンインストール",
+                Strings.UninstallCompleteBody,
+                Strings.UninstallConfirmTitle,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }

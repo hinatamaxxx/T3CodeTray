@@ -961,6 +961,35 @@ RunTest("AiCliUpdateManager defers while busy, skips missing CLIs and tracks sta
     }
 });
 
+RunTest("Strings localization auto-detects OS UI culture and honors AppConfig.Language override", () =>
+{
+    var ja = new System.Globalization.CultureInfo("ja-JP");
+    var en = new System.Globalization.CultureInfo("en-US");
+    var fr = new System.Globalization.CultureInfo("fr-FR");
+
+    Assert(Strings.ResolveIsJapanese(null, ja), "ja-JP defaults to Japanese");
+    Assert(!Strings.ResolveIsJapanese(null, en), "en-US defaults to English");
+    Assert(!Strings.ResolveIsJapanese(null, fr), "non-Japanese defaults to English");
+    Assert(Strings.ResolveIsJapanese("ja", en), "explicit ja overrides en-US");
+    Assert(!Strings.ResolveIsJapanese("en-US", ja), "explicit en overrides ja-JP");
+    Assert(Strings.NormalizeLanguage("  EN ") == "en" && Strings.NormalizeLanguage("ja-JP") == "ja" && Strings.NormalizeLanguage("unknown") is null, "NormalizeLanguage");
+
+    try
+    {
+        Strings.SetLanguage("en");
+        Assert(Strings.T("日本語", "English") == "English", "English string selected");
+        Assert(AgentRecoveryManager.ResumeMessage.Contains("resume", StringComparison.OrdinalIgnoreCase), "English resume prompt");
+
+        Strings.SetLanguage("ja");
+        Assert(Strings.T("日本語", "English") == "日本語", "Japanese string selected");
+        Assert(AgentRecoveryManager.ResumeMessage.Contains("再開"), "Japanese resume prompt");
+    }
+    finally
+    {
+        Strings.SetLanguage(null);
+    }
+});
+
 RunTest("Installed AI CLIs resolve on PATH (informational)", () =>
 {
     foreach (var name in new AppConfig().AiCliTargets)

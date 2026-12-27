@@ -31,6 +31,9 @@ public sealed class AppConfig
     /// <summary>Overrides the T3 home directory (default: %USERPROFILE%\.t3).</summary>
     public string? CustomT3HomeDir { get; set; }
 
+    /// <summary>Optional UI language override ("ja" or "en"). Null follows Windows UI language.</summary>
+    public string? Language { get; set; }
+
     public static string DefaultT3HomeDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".t3");
 
@@ -107,6 +110,7 @@ public sealed class AppConfig
         {
             cfg.CustomT3HomeDir = null;
         }
+        cfg.Language = Strings.NormalizeLanguage(cfg.Language);
         return cfg;
     }
 }

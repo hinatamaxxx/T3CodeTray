@@ -9,7 +9,7 @@
     <AssemblyName>T3CodeTray</AssemblyName>
     <RootNamespace>T3CodeTray</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <AssemblyTitle>T3 Code Tray Companion</AssemblyTitle>
     <Product>T3CodeTray</Product>
   </PropertyGroup>

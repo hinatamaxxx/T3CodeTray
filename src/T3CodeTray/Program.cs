@@ -28,6 +28,7 @@ internal static class Program
 
         if (uninstallFlag)
         {
+            Strings.SetLanguage(AppConfig.Load().Language);
             AppUninstaller.RunInteractiveUninstall(silentFlag, exitSignal);
             return;
         }

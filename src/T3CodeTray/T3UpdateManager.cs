@@ -677,7 +677,9 @@ public sealed class T3UpdateManager
 
             if (manifest is null && LastError is null)
             {
-                LastError = $"GitHub リリースに {channel}.yml が見つかりませんでした";
+                LastError = Strings.T(
+                    $"GitHub リリースに {channel}.yml が見つかりませんでした",
+                    $"Could not find {channel}.yml in GitHub releases");
                 _logger?.Warn(LastError);
             }
 
@@ -976,7 +978,9 @@ public sealed class T3UpdateManager
         }
         if (!hashOk)
         {
-            return (false, "インストーラーの SHA-512 検証に失敗しました");
+            return (false, Strings.T(
+                "インストーラーの SHA-512 検証に失敗しました",
+                "Installer SHA-512 verification failed"));
         }
 
         // Verify valid Windows Authenticode signature & trusted publisher before silent execution.
@@ -985,7 +989,9 @@ public sealed class T3UpdateManager
         if (!sigOk)
         {
             _logger?.Error($"Installer Authenticode verification failed ({update.InstallerPath}): {sigError}");
-            return (false, $"インストーラーの署名検証に失敗しました: {sigError}");
+            return (false, Strings.T(
+                $"インストーラーの署名検証に失敗しました: {sigError}",
+                $"Installer signature verification failed: {sigError}"));
         }
 
         var psi = new ProcessStartInfo
@@ -1002,11 +1008,15 @@ public sealed class T3UpdateManager
         var result = await ProcessRunner.RunAsync(psi, TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
         if (result.TimedOut)
         {
-            return (false, "インストーラーが 5 分以内に終了しませんでした");
+            return (false, Strings.T(
+                "インストーラーが 5 分以内に終了しませんでした",
+                "Installer did not finish within 5 minutes"));
         }
         if (result.ExitCode != 0)
         {
-            return (false, $"インストーラーが終了コード {result.ExitCode} で失敗しました");
+            return (false, Strings.T(
+                $"インストーラーが終了コード {result.ExitCode} で失敗しました",
+                $"Installer exited with code {result.ExitCode}"));
         }
         return (true, "ok");
     }
