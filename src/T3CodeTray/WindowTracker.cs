@@ -230,4 +230,105 @@ public sealed class WindowTracker
             }
         }
     }
+
+    /// <summary>
+    /// Returns the Electron main browser process PID (the process owning a main T3 Code window), if found.
+    /// </summary>
+    public uint? FindMainBrowserProcessId(HashSet<uint>? pids = null)
+    {
+        var mainWindows = FindMainWindows(pids);
+        foreach (var hwnd in mainWindows)
+        {
+            if (NativeMethods.IsWindow(hwnd))
+            {
+                _ = NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
+                if (pid != 0)
+                {
+                    return pid;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Opens a live OS handle to <paramref name="pid"/> immediately so its ExitCode remains readable
+    /// even after the process exits (Process.GetProcessById alone opens the handle lazily).
+    /// </summary>
+    internal static Process? OpenTrackedProcess(uint pid)
+    {
+        Process? proc = null;
+        try
+        {
+            proc = Process.GetProcessById((int)pid);
+            // Force eager Win32 handle acquisition while the process is alive; also prevents PID reuse confusion.
+            _ = proc.SafeHandle;
+            return proc;
+        }
+        catch
+        {
+            try { proc?.Dispose(); } catch { /* ignore */ }
+            return null;
+        }
+    }
+
+    internal static int? TryReadExitedProcessCode(Process? proc, int waitMs = 200)
+    {
+        if (proc is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!proc.HasExited && waitMs > 0)
+            {
+                proc.WaitForExit(waitMs);
+            }
+            return proc.HasExited ? proc.ExitCode : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Terminates running T3 Code processes individually when official native "Keep running in tray"
+    /// intercepts WM_CLOSE. Never uses entireProcessTree so detached external apps (editors, terminals)
+    /// launched from T3 Code are untouched, and re-verifies process name right before Kill to guard PID reuse.
+    /// </summary>
+    public int StopT3Processes()
+    {
+        var pids = GetT3ProcessIds();
+        if (pids.Count == 0)
+        {
+            return 0;
+        }
+
+        int stopped = 0;
+        var mainPid = FindMainBrowserProcessId(pids);
+        var ordered = mainPid.HasValue
+            ? new[] { mainPid.Value }.Concat(pids.Where(p => p != mainPid.Value))
+            : pids;
+
+        foreach (var pid in ordered)
+        {
+            try
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                if (!proc.HasExited && T3Locator.IsT3ProcessName(proc.ProcessName))
+                {
+                    proc.Kill();
+                    stopped++;
+                }
+            }
+            catch
+            {
+                // Already exited or inaccessible.
+            }
+        }
+
+        return stopped;
+    }
 }

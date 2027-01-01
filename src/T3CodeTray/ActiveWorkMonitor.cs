@@ -72,9 +72,6 @@ public sealed class ActiveWorkMonitor
     internal static string SqlStringList(IEnumerable<string> values) =>
         string.Join(",", values.Select(s => "'" + s + "'"));
 
-    internal static bool IsActiveRunStatus(string status) =>
-        !TerminalRunStatuses.Contains(status, StringComparer.OrdinalIgnoreCase);
-
     private SqliteConnection OpenReadOnly()
     {
         var builder = new SqliteConnectionStringBuilder
@@ -334,107 +331,6 @@ public sealed class ActiveWorkMonitor
         }
     }
 
-    /// <summary>
-    /// Returns which of the candidate top-level threads were interrupted (or failed) and are not running anymore.
-    /// Returns null when the database could not be read.
-    /// </summary>
-    public IReadOnlyList<string>? GetInterruptedThreadsSince(IEnumerable<string> candidateThreadIds, DateTimeOffset? since = null)
-    {
-        var candidates = candidateThreadIds.Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.Ordinal).ToList();
-        if (candidates.Count == 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        if (!File.Exists(_dbPath))
-        {
-            return null;
-        }
-
-        try
-        {
-            using var conn = OpenReadOnly();
-            var childrenMap = LoadChildrenMap(conn);
-            var result = new List<string>();
-
-            foreach (var candidate in candidates)
-            {
-                if (IsThreadDeleted(conn, candidate))
-                {
-                    continue;
-                }
-
-                // The whole tree (thread + descendant subagent threads).
-                var tree = CollectTree(candidate, childrenMap);
-
-                bool anyActive = false;
-                bool anyInterrupted = false;
-
-                foreach (var threadId in tree)
-                {
-                    var latest = GetLatestRun(conn, threadId);
-                    if (latest is null)
-                    {
-                        continue;
-                    }
-
-                    if (IsActiveRunStatus(latest.Value.Status))
-                    {
-                        anyActive = true;
-                        break;
-                    }
-
-                    if (IsInterruptedStatus(latest.Value.Status) && IsAfter(latest.Value.Timestamp, since))
-                    {
-                        anyInterrupted = true;
-                    }
-                }
-
-                if (anyActive)
-                {
-                    continue;
-                }
-
-                if (!anyInterrupted)
-                {
-                    anyInterrupted = HasInterruptedSubagent(conn, tree, since);
-                }
-
-                if (anyInterrupted)
-                {
-                    result.Add(candidate);
-                }
-            }
-
-            return result;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    internal static bool IsInterruptedStatus(string status) =>
-        status is "interrupted" or "failed";
-
-    private static bool IsAfter(string? timestamp, DateTimeOffset? since)
-    {
-        if (since is null)
-        {
-            return true;
-        }
-
-        if (string.IsNullOrWhiteSpace(timestamp))
-        {
-            // Unknown time: treat as eligible (rows without a timestamp are still in progress/aborted).
-            return true;
-        }
-
-        return DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var ts)
-            ? ts >= since.Value
-            : true;
-    }
-
     private static bool TableExists(SqliteConnection conn, string table)
     {
         using var cmd = conn.CreateCommand();
@@ -455,54 +351,6 @@ public sealed class ActiveWorkMonitor
                 return true;
             }
         }
-        return false;
-    }
-
-    private static bool IsThreadDeleted(SqliteConnection conn, string threadId)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = $id";
-        cmd.Parameters.AddWithValue("$id", threadId);
-        var value = cmd.ExecuteScalar();
-        return value is not null && value is not DBNull;
-    }
-
-    private static (string Status, string? Timestamp)? GetLatestRun(SqliteConnection conn, string threadId)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText =
-            "SELECT status, COALESCE(completed_at, requested_at) FROM orchestration_v2_projection_runs " +
-            "WHERE thread_id = $id ORDER BY ordinal DESC LIMIT 1";
-        cmd.Parameters.AddWithValue("$id", threadId);
-        using var reader = cmd.ExecuteReader();
-        if (!reader.Read())
-        {
-            return null;
-        }
-
-        return (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
-    }
-
-    private static bool HasInterruptedSubagent(SqliteConnection conn, IReadOnlyCollection<string> tree, DateTimeOffset? since)
-    {
-        foreach (var threadId in tree)
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText =
-                "SELECT status, COALESCE(completed_at, updated_at) FROM orchestration_v2_projection_subagents WHERE thread_id = $id";
-            cmd.Parameters.AddWithValue("$id", threadId);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var status = reader.GetString(0);
-                var ts = reader.IsDBNull(1) ? null : reader.GetString(1);
-                if (status == "interrupted" && IsAfter(ts, since))
-                {
-                    return true;
-                }
-            }
-        }
-
         return false;
     }
 
@@ -549,46 +397,6 @@ public sealed class ActiveWorkMonitor
         }
 
         return map;
-    }
-
-    private static Dictionary<string, List<string>> LoadChildrenMap(SqliteConnection conn)
-    {
-        var children = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var (child, parent) in LoadParentMap(conn))
-        {
-            if (!children.TryGetValue(parent, out var list))
-            {
-                list = [];
-                children[parent] = list;
-            }
-            list.Add(child);
-        }
-        return children;
-    }
-
-    private static List<string> CollectTree(string root, Dictionary<string, List<string>> childrenMap)
-    {
-        var result = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var queue = new Queue<string>();
-        queue.Enqueue(root);
-        while (queue.Count > 0 && result.Count < 500)
-        {
-            var id = queue.Dequeue();
-            if (!seen.Add(id))
-            {
-                continue;
-            }
-            result.Add(id);
-            if (childrenMap.TryGetValue(id, out var kids))
-            {
-                foreach (var k in kids)
-                {
-                    queue.Enqueue(k);
-                }
-            }
-        }
-        return result;
     }
 
     /// <summary>

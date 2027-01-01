@@ -5,7 +5,6 @@ namespace T3CodeTray;
 public sealed class AppConfig
 {
     public bool StartInTray { get; set; } = true;
-    public bool CloseToTray { get; set; } = true;
     public bool AutoRestartOnCrash { get; set; } = true;
     public bool NotifyOnAutoRestart { get; set; } = true;
     public string? CustomT3ExePath { get; set; }
@@ -13,20 +12,12 @@ public sealed class AppConfig
     public int CrashLoopMaxRestarts { get; set; } = 5;
     public int CrashLoopWindowSeconds { get; set; } = 60;
 
-    // --- T3 Code auto-update (idle-aware) ---
+    // --- T3 Code auto-update (idle/voice/input-aware) ---
     public bool AutoUpdateT3Code { get; set; } = true;
     public int T3UpdateCheckIntervalMinutes { get; set; } = 60;
     public int IdleGraceSecondsBeforeUpdate { get; set; } = 30;
     public int ForegroundUserIdleSeconds { get; set; } = 180;
     public int RecentFocusGraceSeconds { get; set; } = 60;
-
-    // --- Interrupted agent recovery ---
-    public bool AutoResumeInterruptedAgents { get; set; } = true;
-
-    // --- AI CLI auto-update ---
-    public bool AutoUpdateAiClis { get; set; } = true;
-    public int AiCliUpdateIntervalHours { get; set; } = 6;
-    public List<string> AiCliTargets { get; set; } = ["claude", "codex", "agy", "grok"];
 
     /// <summary>Overrides the T3 home directory (default: %USERPROFILE%\.t3).</summary>
     public string? CustomT3HomeDir { get; set; }
@@ -100,12 +91,6 @@ public sealed class AppConfig
         cfg.IdleGraceSecondsBeforeUpdate = Math.Clamp(cfg.IdleGraceSecondsBeforeUpdate, 30, 600);
         cfg.ForegroundUserIdleSeconds = Math.Clamp(cfg.ForegroundUserIdleSeconds, 30, 1800);
         cfg.RecentFocusGraceSeconds = Math.Clamp(cfg.RecentFocusGraceSeconds, 10, 600);
-        cfg.AiCliUpdateIntervalHours = Math.Clamp(cfg.AiCliUpdateIntervalHours, 1, 168);
-        cfg.AiCliTargets = (cfg.AiCliTargets ?? [])
-            .Where(t => !string.IsNullOrWhiteSpace(t))
-            .Select(t => t.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
         if (string.IsNullOrWhiteSpace(cfg.CustomT3HomeDir))
         {
             cfg.CustomT3HomeDir = null;

@@ -5,16 +5,8 @@ namespace T3CodeTray;
 
 internal static class NativeMethods
 {
-    public const int WH_KEYBOARD_LL = 13;
-    public const int WH_MOUSE_LL = 14;
-
     public const int WM_NULL = 0x0000;
     public const int WM_CLOSE = 0x0010;
-    public const int WM_NCHITTEST = 0x0084;
-    public const int WM_KEYDOWN = 0x0100;
-    public const int WM_SYSKEYDOWN = 0x0104;
-    public const int WM_LBUTTONDOWN = 0x0201;
-    public const int WM_LBUTTONUP = 0x0202;
 
     public const uint MF_STRING = 0x00000000;
     public const uint MF_UNCHECKED = 0x00000000;
@@ -26,12 +18,6 @@ internal static class NativeMethods
     public const uint TPM_NONOTIFY = 0x0080;
     public const uint TPM_RETURNCMD = 0x0100;
 
-    public const int HTCLOSE = 20;
-    public const int VK_F4 = 0x73;
-    public const uint LLKHF_ALTDOWN = 0x20;
-
-    public const uint SMTO_ABORTIFHUNG = 0x0002;
-    public const uint GA_ROOT = 2;
     public const uint GW_OWNER = 4;
 
     public const int GWL_STYLE = -16;
@@ -48,7 +34,6 @@ internal static class NativeMethods
     public const int OBJID_WINDOW = 0;
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    public delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate void WinEventDelegate(
         IntPtr hWinEventHook,
         uint eventType,
@@ -75,26 +60,6 @@ internal static class NativeMethods
 
         public int Width => Right - Left;
         public int Height => Bottom - Top;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MSLLHOOKSTRUCT
-    {
-        public POINT pt;
-        public uint mouseData;
-        public uint flags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct KBDLLHOOKSTRUCT
-    {
-        public uint vkCode;
-        public uint scanCode;
-        public uint flags;
-        public uint time;
-        public IntPtr dwExtraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -150,38 +115,10 @@ internal static class NativeMethods
     public static extern bool BringWindowToTop(IntPtr hWnd);
 
     [DllImport("user32.dll")]
-    public static extern IntPtr WindowFromPoint(POINT point);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
-
-    [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    public static extern uint GetDpiForWindow(IntPtr hwnd);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SendMessageTimeout(
-        IntPtr hWnd,
-        uint msg,
-        IntPtr wParam,
-        IntPtr lParam,
-        uint fuFlags,
-        uint uTimeout,
-        out IntPtr lpdwResult);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelHookProc lpfn, IntPtr hMod, uint dwThreadId);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetWinEventHook(
@@ -195,9 +132,6 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern IntPtr GetModuleHandle(string? lpModuleName);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr CreatePopupMenu();
@@ -244,12 +178,6 @@ internal static class NativeMethods
         {
             // Older Windows versions without ordinal #135/#136 safely fall back to default native menus.
         }
-    }
-
-    public static IntPtr MakeScreenPointLParam(int x, int y)
-    {
-        uint packed = ((uint)(y & 0xFFFF) << 16) | (uint)(x & 0xFFFF);
-        return new IntPtr(unchecked((int)packed));
     }
 
     public static string GetWindowClassName(IntPtr hWnd)

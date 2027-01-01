@@ -22,7 +22,6 @@ public sealed class TrayApplicationContext : ApplicationContext
     private const uint CmdRestartT3 = 102;
     private const uint CmdStartInTray = 103;
     private const uint CmdAutostart = 104;
-    private const uint CmdCloseToTray = 105;
     private const uint CmdAutoRestart = 106;
     private const uint CmdOpenLog = 107;
     private const uint CmdOpenDataDir = 108;
@@ -30,24 +29,18 @@ public sealed class TrayApplicationContext : ApplicationContext
     private const uint CmdExitTrayOnly = 110;
     private const uint CmdQuitAll = 111;
     private const uint CmdAutoUpdateT3 = 112;
-    private const uint CmdAutoResumeAgents = 113;
-    private const uint CmdAutoUpdateAiClis = 114;
     private const uint CmdCheckT3Update = 115;
     private const uint CmdApplyPendingUpdate = 116;
-    private const uint CmdUpdateAiClisNow = 117;
 
     private readonly AppConfig _config;
     private readonly AppLogger _logger;
     private readonly WindowTracker _windowTracker;
     private readonly CrashBackoffTracker _backoff;
-    private readonly CloseInterceptor _closeInterceptor;
     private readonly SynchronizationContext _uiContext;
     private readonly NativePopupMenuHost _nativeMenuHost;
     private readonly ActiveWorkMonitor _activityMonitor;
     private readonly UserActivityMonitor _userActivityMonitor;
-    private readonly AgentRecoveryManager _recovery;
     private readonly T3UpdateManager _t3Updater;
-    private readonly AiCliUpdateManager _aiCliUpdater;
 
     private readonly NotifyIcon _notifyIcon;
     private readonly System.Windows.Forms.Timer _watchdogTimer;
@@ -74,17 +67,15 @@ public sealed class TrayApplicationContext : ApplicationContext
     private DateTimeOffset _updateFinishedAt = DateTimeOffset.MinValue;
     private string? _cachedExePath;
     private string _lastTooltip = string.Empty;
+    private Process? _trackedMainProcess;
+    private uint _trackedMainPid;
 
-    // Active work / auto-update / recovery state (UI thread only unless noted).
+    // Active work / auto-update state (UI thread only unless noted).
     private volatile ActiveWorkSnapshot _lastActivity = ActiveWorkSnapshot.Unknown("not queried yet");
     private volatile UserActivitySnapshot? _lastUserActivity;
     private AutoUpdateBlockReason _lastUserBlockReason = AutoUpdateBlockReason.None;
-    private long _lastActivityAtTicks; // UTC ticks, Volatile
     private int _activityQueryInFlight; // Interlocked
     private volatile bool _applyingUpdate;
-    private bool _recoveryPending;
-    private volatile bool _recoveryInFlight;
-    private bool _aiCliRunning;
     private DateTimeOffset _nextAutoApplyAllowedAt = DateTimeOffset.MinValue;
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -103,26 +94,12 @@ public sealed class TrayApplicationContext : ApplicationContext
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _nativeMenuHost = new NativePopupMenuHost(OnTaskbarCreated);
 
-        _closeInterceptor = new CloseInterceptor(_uiContext, OnCloseIntercepted, _logger)
-        {
-            Enabled = _config.CloseToTray
-        };
-        _closeInterceptor.Start();
-
         _winEventDelegate = OnWinEventShow;
 
         var t3Home = _config.ResolveT3HomeDir();
         _activityMonitor = ActiveWorkMonitor.ForT3Home(t3Home);
         _userActivityMonitor = new UserActivityMonitor();
-        _recovery = new AgentRecoveryManager(t3Home, _activityMonitor, _logger);
         _t3Updater = new T3UpdateManager(_config, _logger);
-        _aiCliUpdater = new AiCliUpdateManager(_config, CanRunAiCliUpdateNow, _logger);
-        if (_config.AutoResumeInterruptedAgents && _recovery.CurrentSnapshot is not null)
-        {
-            // A fresh snapshot survived a tray/T3 shutdown (crash, reboot): resume once T3 Code is up.
-            _recoveryPending = true;
-            _logger.Info($"Found recovery snapshot with {_recovery.CurrentSnapshot.ThreadIds.Count} thread(s); recovery will run when T3 Code is ready.");
-        }
 
         _cachedExePath = T3Locator.FindT3Executable(_config.CustomT3ExePath);
         _notifyIcon = new NotifyIcon
@@ -177,9 +154,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             Timeout.Infinite,
             executeOnlyOnce: false);
 
-        _logger.Info($"T3CodeTray started (autostart={launchedViaAutostart}, startInTray={_config.StartInTray}, closeToTray={_config.CloseToTray}, autoRestart={_config.AutoRestartOnCrash}).");
+        _logger.Info($"T3CodeTray started (autostart={launchedViaAutostart}, startInTray={_config.StartInTray}, autoRestart={_config.AutoRestartOnCrash}, nativeKeepRunningInTray={T3Locator.IsNativeKeepRunningInTrayEnabled(t3Home)}).");
 
-        SystemEvents.SessionEnding += OnSessionEnding;
+        SystemEvents.SessionEnded += OnSessionEnded;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
@@ -205,11 +182,10 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (e.Mode == PowerModes.Resume)
         {
-            _logger.Info("System resumed from sleep; refreshing hooks and window state.");
+            _logger.Info("System resumed from sleep; refreshing window state.");
             _uiContext.Post(_ =>
             {
                 if (_cleanedUp) return;
-                _closeInterceptor.ReinstallHooks();
                 RefreshWindowState();
             }, null);
         }
@@ -222,7 +198,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             _uiContext.Post(_ =>
             {
                 if (_cleanedUp) return;
-                _closeInterceptor.ReinstallHooks();
                 RefreshWindowState();
             }, null);
         }
@@ -230,53 +205,51 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void ShowNativeContextMenu()
     {
+        if (_cleanedUp || _intentionalExit)
+        {
+            return;
+        }
+
         var (_, toggleText) = GetStateLabels(_state);
         var statusText = BuildStatusText();
         bool autostartEnabled = StartupRegistry.IsEnabled();
         var ready = _t3Updater.Ready;
-        bool showApplyNow = ready is not null && !_applyingUpdate && !_t3Updater.IsChecking && _t3Updater.State == T3UpdateState.ReadyWaitingForIdle;
+        bool busyTransition = _applyingUpdate || _intentionalRestart;
+        bool showApplyNow = ready is not null && !busyTransition && !_t3Updater.IsChecking && _t3Updater.State == T3UpdateState.ReadyWaitingForIdle;
 
         var items = new List<NativeMenuItemSpec>
         {
             new(CmdStatus, statusText, Enabled: false),
             NativeMenuItemSpec.Separator,
-            new(CmdToggleWindow, toggleText, Enabled: !_applyingUpdate, IsDefault: true),
-            new(CmdRestartT3, Strings.T("T3 Code を再起動", "Restart T3 Code"), Enabled: !_applyingUpdate),
+            new(CmdToggleWindow, toggleText, Enabled: !busyTransition, IsDefault: true),
+            new(CmdRestartT3, Strings.T("T3 Code を再起動", "Restart T3 Code"), Enabled: !busyTransition),
             NativeMenuItemSpec.Separator,
             new(CmdStartInTray, Strings.T("通知領域で起動する", "Start hidden in tray"), Checked: _config.StartInTray),
             new(CmdAutostart, Strings.T("Windows ログイン時に自動起動", "Launch at Windows sign-in"), Checked: autostartEnabled),
-            new(CmdCloseToTray, Strings.T("× ボタンで閉じずにトレイへ格納", "Close button minimizes to tray"), Checked: _config.CloseToTray),
             new(CmdAutoRestart, Strings.T("クラッシュ時に自動再起動", "Auto-restart on crash"), Checked: _config.AutoRestartOnCrash),
             new(CmdAutoUpdateT3, Strings.T("T3 Code を自動アップデート（待機時に適用）", "Auto-update T3 Code (apply when idle)"), Checked: _config.AutoUpdateT3Code),
-            new(CmdAutoResumeAgents, Strings.T("再起動時に中断エージェントを自動復旧", "Auto-resume interrupted agents on restart"), Checked: _config.AutoResumeInterruptedAgents),
-            new(CmdAutoUpdateAiClis, Strings.T("AI CLI（Claude/Codex/agy/Grok）を自動更新", "Auto-update AI CLIs (Claude/Codex/agy/Grok)"), Checked: _config.AutoUpdateAiClis),
             NativeMenuItemSpec.Separator,
             new(CmdCheckT3Update,
                 _t3Updater.IsChecking
                     ? Strings.T("T3 Code のアップデートを確認中...", "Checking for T3 Code updates...")
                     : Strings.T("T3 Code のアップデートを確認", "Check for T3 Code updates"),
-                Enabled: !_t3Updater.IsChecking && !_applyingUpdate),
+                Enabled: !_t3Updater.IsChecking && !busyTransition),
         };
         if (showApplyNow)
         {
             items.Add(new(CmdApplyPendingUpdate, Strings.T(
-                $"待機中のアップデート（{ready!.Version}）を今すぐ適用...（作業中スレッドは自動復旧）",
-                $"Apply pending update ({ready!.Version}) now... (active threads auto-resume)")));
+                $"待機中のアップデート（{ready!.Version}）を今すぐ適用...",
+                $"Apply pending update ({ready!.Version}) now...")));
         }
         items.AddRange(new[]
         {
-            new NativeMenuItemSpec(CmdUpdateAiClisNow,
-                _aiCliRunning
-                    ? Strings.T("AI CLI を更新中...", "Updating AI CLIs...")
-                    : Strings.T("AI CLI を今すぐ確認・更新", "Check & update AI CLIs now"),
-                Enabled: !_aiCliRunning && !_applyingUpdate),
             NativeMenuItemSpec.Separator,
             new(CmdOpenLog, Strings.T("ログを開く", "Open log file")),
             new(CmdOpenDataDir, Strings.T("設定フォルダを開く", "Open data folder")),
-            new(CmdUninstall, Strings.T("アンインストール...", "Uninstall..."), Enabled: !_applyingUpdate),
+            new(CmdUninstall, Strings.T("アンインストール...", "Uninstall..."), Enabled: !busyTransition),
             NativeMenuItemSpec.Separator,
-            new(CmdExitTrayOnly, Strings.T("トレイのみ終了（T3 Code は維持）", "Exit tray helper only (keep T3 Code)"), Enabled: !_applyingUpdate),
-            new(CmdQuitAll, Strings.T("T3 Code とトレイを完全終了", "Quit T3 Code and tray"), Enabled: !_applyingUpdate)
+            new(CmdExitTrayOnly, Strings.T("トレイのみ終了（T3 Code は維持）", "Exit tray helper only (keep T3 Code)"), Enabled: !busyTransition),
+            new(CmdQuitAll, Strings.T("T3 Code とトレイを完全終了", "Quit T3 Code and tray"), Enabled: !busyTransition)
         });
 
         uint cmd = _nativeMenuHost.ShowAtCursor(items);
@@ -295,11 +268,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             case CmdAutostart:
                 ToggleWindowsAutostart(!autostartEnabled);
                 break;
-            case CmdCloseToTray:
-                _config.CloseToTray = !_config.CloseToTray;
-                _closeInterceptor.Enabled = _config.CloseToTray;
-                SaveConfigSafe();
-                break;
             case CmdAutoRestart:
                 _config.AutoRestartOnCrash = !_config.AutoRestartOnCrash;
                 if (_config.AutoRestartOnCrash)
@@ -313,27 +281,11 @@ public sealed class TrayApplicationContext : ApplicationContext
                 _t3Updater.ResetIdleTracking();
                 SaveConfigSafe();
                 break;
-            case CmdAutoResumeAgents:
-                _config.AutoResumeInterruptedAgents = !_config.AutoResumeInterruptedAgents;
-                if (!_config.AutoResumeInterruptedAgents)
-                {
-                    _recoveryPending = false;
-                    _recovery.ClearSnapshot();
-                }
-                SaveConfigSafe();
-                break;
-            case CmdAutoUpdateAiClis:
-                _config.AutoUpdateAiClis = !_config.AutoUpdateAiClis;
-                SaveConfigSafe();
-                break;
             case CmdCheckT3Update:
                 CheckT3UpdateAsync(manual: true);
                 break;
             case CmdApplyPendingUpdate:
                 ConfirmAndApplyPendingUpdateNow();
-                break;
-            case CmdUpdateAiClisNow:
-                RunAiCliUpdateAsync(force: true);
                 break;
             case CmdOpenLog:
                 OpenPathInShell(_logger.LogPath);
@@ -356,9 +308,9 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void UninstallFromTray()
     {
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
         {
-            _logger.Info("Ignoring UninstallFromTray while T3 Code update is being applied.");
+            _logger.Info("Ignoring UninstallFromTray while T3 Code update or restart is in progress.");
             return;
         }
 
@@ -374,9 +326,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
         {
-            _logger.Info("Ignoring UninstallFromTray confirmation because T3 Code update started while dialog was open.");
+            _logger.Info("Ignoring UninstallFromTray confirmation because T3 Code update or restart started while dialog was open.");
             return;
         }
 
@@ -385,10 +337,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         _watchdogTimer.Stop();
         _restartTimer.Stop();
         StopStartupHideSuppression();
-        _closeInterceptor.Enabled = false;
 
-        // Restore T3 Code if currently hidden before removing the tray helper.
-        if (_windowTracker.IsT3Running())
+        // Restore T3 Code if currently hidden and official native tray is not enabled.
+        if (_windowTracker.IsT3Running() && !T3Locator.IsNativeKeepRunningInTrayEnabled(_config.ResolveT3HomeDir()))
         {
             var mainWindows = _windowTracker.FindMainWindows();
             if (!_windowTracker.HasAnyVisibleMainWindow(mainWindows))
@@ -413,14 +364,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         CleanupAndExit();
     }
 
-    private void OnSessionEnding(object sender, SessionEndingEventArgs e)
+    private void OnSessionEnded(object sender, SessionEndedEventArgs e)
     {
-        _logger.Info($"Windows session ending ({e.Reason}); pausing watchdog.");
+        _logger.Info($"Windows session ended ({e.Reason}); pausing watchdog.");
         _intentionalExit = true;
         _watchdogTimer.Stop();
         _restartTimer.Stop();
         StopStartupHideSuppression();
-        _closeInterceptor.Enabled = false;
     }
 
     private void InitializeOnStartup(bool launchedViaAutostart)
@@ -429,11 +379,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             _wasT3Running = true;
             _runningSince = DateTimeOffset.UtcNow;
-            if (_recoveryPending)
-            {
-                _recoveryPending = false;
-                _logger.Info("Cleared pending recovery flag because T3 Code is already running.");
-            }
             RefreshWindowState();
             _logger.Info("Attached to already-running T3 Code instance.");
         }
@@ -442,18 +387,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             bool hideOnLaunch = _config.StartInTray || launchedViaAutostart;
             LaunchT3(hideOnLaunch);
         }
-    }
-
-    private void OnCloseIntercepted(IntPtr hwnd)
-    {
-        if (_intentionalExit || _intentionalRestart)
-        {
-            return;
-        }
-
-        _logger.Info($"Intercepted close on HWND 0x{hwnd.ToInt64():X}; hiding T3 Code to tray.");
-        _windowTracker.HideWindow(hwnd);
-        RefreshWindowState();
     }
 
     private void BeginStartupHideSuppression()
@@ -576,7 +509,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             _runningSince = DateTimeOffset.UtcNow;
             _logger.Info($"Launched T3 Code: {exePath} (hideOnStart={hideOnStart})");
             UpdateStatus(hideOnStart ? SupervisorState.RunningHidden : SupervisorState.RunningVisible);
-            StartRecoveryIfPending(forced: false);
         }
         catch (Exception ex)
         {
@@ -588,9 +520,9 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void ToggleT3Window()
     {
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
         {
-            _logger.Info("Ignoring ToggleT3Window while T3 Code update is being applied.");
+            _logger.Info("Ignoring ToggleT3Window while T3 Code update, restart, or exit is in progress.");
             return;
         }
 
@@ -616,9 +548,9 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void ShowOrLaunchT3()
     {
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
         {
-            _logger.Info("Ignoring ShowOrLaunchT3 while T3 Code update is being applied.");
+            _logger.Info("Ignoring ShowOrLaunchT3 while T3 Code update, restart, or exit is in progress.");
             return;
         }
 
@@ -649,11 +581,101 @@ public sealed class TrayApplicationContext : ApplicationContext
         RefreshWindowState();
     }
 
-    private void RestartT3Manually()
+    private async Task<bool> CloseT3ForManagedActionAsync(TimeSpan gracefulTimeout)
     {
-        if (_applyingUpdate)
+        if (!_windowTracker.IsT3Running())
         {
-            _logger.Info("Ignoring RestartT3Manually while T3 Code update is being applied.");
+            return true;
+        }
+
+        // Always send WM_CLOSE first so T3 Code persists mainWindowBounds and exits cleanly when native tray is off.
+        _windowTracker.RequestGracefulClose();
+
+        bool nativeTrayEnabled = T3Locator.IsNativeKeepRunningInTrayEnabled(_config.ResolveT3HomeDir());
+        var firstWait = nativeTrayEnabled
+            ? TimeSpan.FromSeconds(Math.Min(3, gracefulTimeout.TotalSeconds))
+            : gracefulTimeout;
+
+        var deadline = DateTimeOffset.UtcNow + firstWait;
+        while (_windowTracker.IsT3Running() && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(250);
+        }
+
+        if (!_windowTracker.IsT3Running())
+        {
+            return true;
+        }
+
+        if (!nativeTrayEnabled)
+        {
+            return false;
+        }
+
+        // Official "Keep running in tray" intentionally intercepts WM_CLOSE and hides the window instead of exiting.
+        // For managed restart / idle-verified update / explicit quit, stop T3 Code's verified processes individually.
+        _logger.Info("T3 Code native Keep running in tray intercepted WM_CLOSE; stopping T3 Code processes.");
+        _windowTracker.StopT3Processes();
+        var stopDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (_windowTracker.IsT3Running() && DateTimeOffset.UtcNow < stopDeadline)
+        {
+            await Task.Delay(250);
+        }
+
+        return !_windowTracker.IsT3Running();
+    }
+
+    private void TrackMainProcess(HashSet<uint> pids)
+    {
+        var mainPid = _windowTracker.FindMainBrowserProcessId(pids);
+        if (!mainPid.HasValue || (mainPid.Value == _trackedMainPid && _trackedMainProcess is not null))
+        {
+            return;
+        }
+
+        DisposeTrackedMainProcess();
+        _trackedMainProcess = WindowTracker.OpenTrackedProcess(mainPid.Value);
+        _trackedMainPid = _trackedMainProcess is not null ? mainPid.Value : 0;
+    }
+
+    private int? ConsumeTrackedMainExitCode()
+    {
+        var proc = _trackedMainProcess;
+        _trackedMainProcess = null;
+        _trackedMainPid = 0;
+        if (proc is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return WindowTracker.TryReadExitedProcessCode(proc, waitMs: 200);
+        }
+        finally
+        {
+            proc.Dispose();
+        }
+    }
+
+    private void DisposeTrackedMainProcess()
+    {
+        try { _trackedMainProcess?.Dispose(); } catch { /* ignore */ }
+        _trackedMainProcess = null;
+        _trackedMainPid = 0;
+    }
+
+    /// <summary>
+    /// Exit code 0 indicates a clean user-initiated quit (e.g. from T3 Code's native tray menu "Quit");
+    /// non-zero or unknown exit codes indicate a crash that should trigger auto-restart.
+    /// </summary>
+    internal static bool ShouldAutoRestartAfterExit(int? exitCode) => exitCode is null or not 0;
+
+    private async void RestartT3Manually()
+    {
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
+        {
+            _logger.Info("Ignoring RestartT3Manually while a restart, update, or exit is already in progress.");
             return;
         }
 
@@ -661,33 +683,33 @@ public sealed class TrayApplicationContext : ApplicationContext
         _intentionalRestart = true;
         _restartTimer.Stop();
         StopStartupHideSuppression();
-        _closeInterceptor.Enabled = false;
+        DisposeTrackedMainProcess();
 
         _logger.Info("Manual restart requested.");
-        if (_config.AutoResumeInterruptedAgents && _recovery.CurrentSnapshot is not null)
+        bool closed = false;
+        try
         {
-            _recoveryPending = true;
-        }
-        if (_windowTracker.IsT3Running())
-        {
-            _windowTracker.RequestGracefulClose();
-        }
-
-        Task.Run(async () =>
-        {
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(8);
-            while (_windowTracker.IsT3Running() && DateTimeOffset.UtcNow < deadline)
+            closed = await CloseT3ForManagedActionAsync(TimeSpan.FromSeconds(8));
+            if (!closed)
             {
-                await Task.Delay(250);
+                _logger.Warn("Manual restart aborted: T3 Code did not exit before timeout.");
             }
-
-            _uiContext.Post(_ =>
+        }
+        finally
+        {
+            _intentionalRestart = false;
+            if (!_cleanedUp && !_intentionalExit)
             {
-                _intentionalRestart = false;
-                _closeInterceptor.Enabled = _config.CloseToTray;
-                LaunchT3(hideOnStart: false);
-            }, null);
-        });
+                if (closed)
+                {
+                    LaunchT3(hideOnStart: false);
+                }
+                else
+                {
+                    RefreshWindowState();
+                }
+            }
+        }
     }
 
     private void WatchdogTick()
@@ -707,7 +729,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             {
                 _runningSince = now;
                 _logger.Info("Detected T3 Code running.");
-                StartRecoveryIfPending(forced: false);
             }
 
             _wasT3Running = true;
@@ -722,9 +743,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
 
             _backoff.NotifyStableRunning(now, _runningSince);
+            TrackMainProcess(pids);
 
             var mainWindows = _windowTracker.FindMainWindows(pids);
-            _closeInterceptor.UpdateTrackedMainWindows(mainWindows);
             _userActivityMonitor.RecordForegroundObservation(pids, now);
 
             bool anyVisible = _windowTracker.HasAnyVisibleMainWindow(mainWindows);
@@ -733,11 +754,11 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _closeInterceptor.UpdateTrackedMainWindows(Array.Empty<IntPtr>());
         StopStartupHideSuppression();
 
         if (T3Locator.IsUpdaterRunning())
         {
+            DisposeTrackedMainProcess();
             if (_state != SupervisorState.Updating)
             {
                 _logger.Info("T3 Code updater detected; pausing auto-restart until update finishes.");
@@ -775,12 +796,15 @@ public sealed class TrayApplicationContext : ApplicationContext
         if (_wasT3Running)
         {
             _wasT3Running = false;
-            _logger.Warn("T3 Code exited unexpectedly.");
-            if (_config.AutoResumeInterruptedAgents && _recovery.CurrentSnapshot is not null)
+            var exitCode = ConsumeTrackedMainExitCode();
+            if (!ShouldAutoRestartAfterExit(exitCode))
             {
-                _recoveryPending = true;
-                _logger.Info("Active agents were running at exit; they will be resumed after T3 Code restarts.");
+                _logger.Info("T3 Code exited cleanly (exit code 0); skipping crash auto-restart.");
+                UpdateStatus(SupervisorState.Stopped);
+                return;
             }
+
+            _logger.Warn($"T3 Code exited unexpectedly (exitCode={exitCode?.ToString() ?? "unknown"}).");
 
             if (!_config.AutoRestartOnCrash)
             {
@@ -849,13 +873,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         var pids = _windowTracker.GetT3ProcessIds();
         if (pids.Count == 0)
         {
-            _closeInterceptor.UpdateTrackedMainWindows(Array.Empty<IntPtr>());
+            // Keep _trackedMainProcess intact so WatchdogTick can still read the exit code on sleep-resume/unlock.
             UpdateStatus(SupervisorState.Stopped);
             return;
         }
 
+        TrackMainProcess(pids);
         var mainWindows = _windowTracker.FindMainWindows(pids);
-        _closeInterceptor.UpdateTrackedMainWindows(mainWindows);
         bool anyVisible = _windowTracker.HasAnyVisibleMainWindow(mainWindows);
         _wasHiddenBeforeExit = !anyVisible && mainWindows.Count > 0;
         UpdateStatus(anyVisible ? SupervisorState.RunningVisible : SupervisorState.RunningHidden);
@@ -904,14 +928,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         if (_applyingUpdate || _state == SupervisorState.ApplyingUpdate)
         {
             return Strings.T("状態: アップデート適用中...", "Status: Applying update...");
-        }
-
-        if (_aiCliRunning)
-        {
-            var target = _aiCliUpdater.CurrentTarget;
-            return target is null
-                ? Strings.T("状態: AI CLI 更新中...", "Status: Updating AI CLIs...")
-                : Strings.T($"状態: AI CLI 更新中...（{target}）", $"Status: Updating AI CLI ({target})...");
         }
 
         var (baseText, _) = GetStateLabels(_state);
@@ -1028,7 +1044,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             _lastActivity = snap;
             _lastUserActivity = userSnap;
             var now = DateTimeOffset.UtcNow;
-            Volatile.Write(ref _lastActivityAtTicks, now.UtcTicks);
 
             if (previous.QuerySucceeded != snap.QuerySucceeded && !snap.QuerySucceeded)
             {
@@ -1039,14 +1054,6 @@ public sealed class TrayApplicationContext : ApplicationContext
                                              previous.ActiveAuxWorkCount != snap.ActiveAuxWorkCount))
             {
                 _logger.Info($"Active work: runs={snap.ActiveRunCount}, subagents={snap.ActiveSubagentCount}, turns={snap.ActiveTurnCount}, workflows={snap.ActiveWorkflowCount}, aux={snap.ActiveAuxWorkCount}, topLevelThreads={snap.ActiveTopLevelThreadIds.Count}.");
-            }
-
-            // Keep the recovery snapshot up to date only while T3 Code is up and stable.
-            if (_config.AutoResumeInterruptedAgents && IsT3RunningState && _wasT3Running &&
-                !_applyingUpdate && !_recoveryPending && !_recoveryInFlight && !_intentionalRestart && !_intentionalExit &&
-                _windowTracker.IsT3Running())
-            {
-                _recovery.ObserveActiveWork(snap, now);
             }
 
             var blockReason = GetCurrentUserBlockReason(userSnap);
@@ -1067,7 +1074,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
             _lastUserBlockReason = blockReason;
 
-            if (_config.AutoUpdateT3Code && !_applyingUpdate && !_intentionalRestart && !_recoveryInFlight && !_aiCliRunning &&
+            if (_config.AutoUpdateT3Code && !_applyingUpdate && !_intentionalRestart &&
                 IsT3RunningState && now >= _nextAutoApplyAllowedAt &&
                 _t3Updater.ObserveIdleAndShouldApply(
                     snap,
@@ -1110,23 +1117,6 @@ public sealed class TrayApplicationContext : ApplicationContext
                 _ = Task.Run(() => _t3Updater.TryAdoptPendingUpdate(exe));
             }
         }
-
-        // AI CLI update: only when due and T3 Code is confirmed idle.
-        if (_config.AutoUpdateAiClis && !_aiCliRunning && now - _startedAt >= TimeSpan.FromMinutes(3) && CanRunAiCliUpdateNow())
-        {
-            RunAiCliUpdateAsync(force: false);
-        }
-    }
-
-    /// <summary>Called from a background thread by AiCliUpdateManager; reads only immutable snapshots / flags.</summary>
-    private bool CanRunAiCliUpdateNow()
-    {
-        var activity = _lastActivity;
-        return activity.IsConfirmedIdle &&
-            !_applyingUpdate &&
-            !_recoveryInFlight &&
-            _t3Updater.State != T3UpdateState.Applying &&
-            DateTimeOffset.UtcNow.UtcTicks - Volatile.Read(ref _lastActivityAtTicks) < TimeSpan.FromSeconds(30).Ticks;
     }
 
     private async void CheckT3UpdateAsync(bool manual)
@@ -1207,7 +1197,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void ConfirmAndApplyPendingUpdateNow()
     {
         var ready = _t3Updater.Ready;
-        if (ready is null || _applyingUpdate || _t3Updater.IsChecking)
+        if (ready is null || _applyingUpdate || _intentionalRestart || _intentionalExit || _t3Updater.IsChecking)
         {
             return;
         }
@@ -1224,21 +1214,17 @@ public sealed class TrayApplicationContext : ApplicationContext
                 $"T3 Code {ready.Version} を今すぐ適用しますか？\n\n" +
                 $"現在の状況: {workText}\n\n" +
                 "・T3 Code を一度終了してアップデートし、自動で再起動します。\n" +
-                (_config.AutoResumeInterruptedAgents
-                    ? "・中断された作業中スレッドには、再起動後に続きを再開するよう自動でメッセージを送ります。"
-                    : "・「再起動時に中断エージェントを自動復旧」が OFF のため、中断した作業は自動で再開されません。"),
+                "・中断したスレッドの再開は、T3 Code 本体の「Continue threads after server update」設定に従います。",
                 $"Apply T3 Code {ready.Version} now?\n\n" +
                 $"Current status: {workText}\n\n" +
                 "- T3 Code will close, install the update, and relaunch automatically.\n" +
-                (_config.AutoResumeInterruptedAgents
-                    ? "- Interrupted active threads will automatically receive a resume prompt after restart."
-                    : "- 'Auto-resume interrupted agents' is OFF, so interrupted work will not be resumed automatically.")),
+                "- Resuming interrupted threads is handled by T3 Code's built-in 'Continue threads after server update' setting."),
             Strings.T("T3 Code のアップデート", "Update T3 Code"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
 
-        if (result == DialogResult.Yes)
+        if (result == DialogResult.Yes && !_applyingUpdate && !_intentionalRestart && !_intentionalExit && !_cleanedUp)
         {
             ApplyPendingUpdateAsync(forced: true);
         }
@@ -1247,7 +1233,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private async void ApplyPendingUpdateAsync(bool forced)
     {
         var ready = _t3Updater.Ready;
-        if (ready is null || _applyingUpdate || _t3Updater.IsChecking || _cleanedUp)
+        if (ready is null || _applyingUpdate || _intentionalRestart || _intentionalExit || _t3Updater.IsChecking || _cleanedUp)
         {
             return;
         }
@@ -1279,10 +1265,32 @@ public sealed class TrayApplicationContext : ApplicationContext
                 return;
             }
 
+            // Pre-verify installer SHA-512 & Authenticode signature BEFORE the final pre-close safety probe
+            // so the ~1-2s verification window never opens a TOCTOU gap after the idle/voice/input check.
+            var (preValid, preError) = await Task.Run(() => _t3Updater.VerifyInstallerIntegrity(ready));
+            if (_cleanedUp || _intentionalExit)
+            {
+                return;
+            }
+            if (!preValid)
+            {
+                _logger.Error($"Aborting update before closing T3 Code: {preError}");
+                _t3Updater.MarkApplyFinished(success: false, error: preError, blockAutoRetryForVersion: !forced);
+                if (forced && !string.IsNullOrEmpty(preError))
+                {
+                    _notifyIcon.ShowBalloonTip(
+                        5000,
+                        Strings.T("T3 Code のアップデートを適用できませんでした", "Could not apply T3 Code update"),
+                        preError,
+                        ToolTipIcon.Warning);
+                }
+                return;
+            }
+
             if (!forced)
             {
-                // Final fresh pre-close safety gate with timeout to eliminate TOCTOU races with
-                // newly started agents, voice recording, or active typing/focus.
+                // Final fresh pre-close safety gate with timeout immediately before closing T3 Code
+                // to eliminate TOCTOU races with newly started agents, voice recording, or active typing/focus.
                 ActiveWorkSnapshot freshActivity;
                 UserActivitySnapshot freshUser;
                 try
@@ -1311,7 +1319,6 @@ public sealed class TrayApplicationContext : ApplicationContext
 
                 _lastActivity = freshActivity;
                 _lastUserActivity = freshUser;
-                Volatile.Write(ref _lastActivityAtTicks, DateTimeOffset.UtcNow.UtcTicks);
 
                 var freshBlock = GetCurrentUserBlockReason(freshUser);
                 if (!freshActivity.IsConfirmedIdle || freshBlock != AutoUpdateBlockReason.None)
@@ -1326,7 +1333,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _intentionalRestart = true;
             _restartTimer.Stop();
             StopStartupHideSuppression();
-            _closeInterceptor.Enabled = false;
+            DisposeTrackedMainProcess();
             _t3Updater.MarkApplying();
             UpdateStatus(SupervisorState.ApplyingUpdate);
 
@@ -1336,32 +1343,15 @@ public sealed class TrayApplicationContext : ApplicationContext
                 : _config.StartInTray;
             _logger.Info($"Applying T3 Code update {ready.Version} (forced={forced}, wasRunning={wasRunning}, wasHidden={wasHidden}).");
 
-            if (forced && _config.AutoResumeInterruptedAgents)
-            {
-                var fresh = await Task.Run(() => _activityMonitor.GetSnapshot());
-                var ids = fresh.QuerySucceeded ? fresh.ActiveTopLevelThreadIds : _lastActivity.ActiveTopLevelThreadIds;
-                if (ids.Count > 0)
-                {
-                    _recovery.SaveSnapshot(ids, DateTimeOffset.UtcNow, "forced-update");
-                }
-                _recoveryPending = _recovery.CurrentSnapshot is not null;
-            }
-
             if (wasRunning)
             {
-                _windowTracker.RequestGracefulClose();
-                var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-                while (_windowTracker.IsT3Running() && DateTimeOffset.UtcNow < deadline)
-                {
-                    await Task.Delay(500);
-                }
-
-                if (_windowTracker.IsT3Running())
+                bool closed = await CloseT3ForManagedActionAsync(TimeSpan.FromSeconds(20));
+                if (!closed)
                 {
                     blockAutoRetry = !forced;
                     message = Strings.T(
-                        "T3 Code が 20 秒以内に終了しなかったため、アップデートを中止しました。",
-                        "T3 Code did not exit within 20 seconds; update aborted.");
+                        "T3 Code が終了しなかったため、アップデートを中止しました。",
+                        "T3 Code did not exit; update aborted.");
                     _logger.Warn(message);
                     return;
                 }
@@ -1440,7 +1430,6 @@ public sealed class TrayApplicationContext : ApplicationContext
                     _nextAutoApplyAllowedAt = DateTimeOffset.UtcNow.AddMinutes(30);
                 }
                 _intentionalRestart = false;
-                _closeInterceptor.Enabled = _config.CloseToTray;
                 _backoff.Reset();
 
                 if (!_cleanedUp && !_intentionalExit)
@@ -1461,7 +1450,6 @@ public sealed class TrayApplicationContext : ApplicationContext
                         _wasT3Running = true;
                         _runningSince = DateTimeOffset.UtcNow;
                         RefreshWindowState();
-                        StartRecoveryIfPending(forced: true);
                     }
 
                     if (success)
@@ -1484,130 +1472,6 @@ public sealed class TrayApplicationContext : ApplicationContext
                     }
                 }
             }
-        }
-    }
-
-    private void StartRecoveryIfPending(bool forced)
-    {
-        if (!_recoveryPending || _recoveryInFlight || !_config.AutoResumeInterruptedAgents || _cleanedUp)
-        {
-            return;
-        }
-
-        _recoveryPending = false;
-        _recoveryInFlight = true;
-        _logger.Info("Starting interrupted agent recovery.");
-
-        Task.Run(async () =>
-        {
-            RecoveryResult result;
-            try
-            {
-                result = await _recovery.RecoverAfterRestartAsync(forced, _shutdownCts.Token);
-            }
-            catch (Exception ex)
-            {
-                result = new RecoveryResult(0, 0, Array.Empty<string>(), ex.Message);
-            }
-
-            _uiContext.Post(_ =>
-            {
-                _recoveryInFlight = false;
-                if (_cleanedUp)
-                {
-                    return;
-                }
-
-                if (result.Resumed > 0)
-                {
-                    _notifyIcon.ShowBalloonTip(
-                        5000,
-                        Strings.T("中断したエージェントを再開しました", "Resumed interrupted agents"),
-                        Strings.T(
-                            $"中断されていた {result.Resumed} 件のスレッドに続きの再開を依頼しました。",
-                            $"Sent resume requests to {result.Resumed} interrupted thread(s)."),
-                        ToolTipIcon.Info);
-                }
-            }, null);
-        });
-    }
-
-    private async void RunAiCliUpdateAsync(bool force)
-    {
-        if (_aiCliRunning || _cleanedUp)
-        {
-            return;
-        }
-
-        if (force && !CanRunAiCliUpdateNow())
-        {
-            _notifyIcon.ShowBalloonTip(
-                4000,
-                Strings.T("AI CLI の更新を延期しました", "AI CLI update deferred"),
-                Strings.T(
-                    "T3 Code で作業中のスレッドやサブエージェントがあるため、終わってから更新します。",
-                    "T3 Code has active threads or subagents. Updates will run once work finishes."),
-                ToolTipIcon.Info);
-            return;
-        }
-
-        _aiCliRunning = true;
-        try
-        {
-            var summary = await Task.Run(() => _aiCliUpdater.RunUpdateCheckAsync(force, _shutdownCts.Token));
-            if (_cleanedUp)
-            {
-                return;
-            }
-
-            if (summary.Ran && summary.UpdatedCount > 0)
-            {
-                var lines = summary.Results.Where(r => r.VersionChanged)
-                    .Select(r => $"{r.Target}: {r.VersionBefore} → {r.VersionAfter}");
-                _notifyIcon.ShowBalloonTip(
-                    5000,
-                    Strings.T("AI CLI を更新しました", "AI CLIs updated"),
-                    string.Join("\n", lines),
-                    ToolTipIcon.Info);
-            }
-            else if (force && summary.Ran)
-            {
-                var installed = summary.Results.Where(r => r.Installed).ToList();
-                var failed = installed.Where(r => !r.Succeeded).Select(r => r.Target).ToList();
-                _notifyIcon.ShowBalloonTip(
-                    4000,
-                    Strings.T("AI CLI の確認が完了しました", "AI CLI check complete"),
-                    failed.Count > 0
-                        ? Strings.T(
-                            $"最新、または更新に失敗: {string.Join(", ", failed)}（詳細はログ）",
-                            $"Up to date, or failed to update: {string.Join(", ", failed)} (see log)")
-                        : Strings.T(
-                            $"すべて最新です（{string.Join(", ", installed.Select(r => $"{r.Target} {r.VersionAfter}"))}）",
-                            $"All up to date ({string.Join(", ", installed.Select(r => $"{r.Target} {r.VersionAfter}"))})"),
-                    ToolTipIcon.Info);
-            }
-            else if (force && !summary.Ran)
-            {
-                _notifyIcon.ShowBalloonTip(
-                    4000,
-                    Strings.T("AI CLI の更新を延期しました", "AI CLI update deferred"),
-                    Strings.T(
-                        "T3 Code が作業中のため、終わってから更新します。",
-                        "T3 Code is currently busy. Updates will run once it is idle."),
-                    ToolTipIcon.Info);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // shutting down
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("AI CLI update failed", ex);
-        }
-        finally
-        {
-            _aiCliRunning = false;
         }
     }
 
@@ -1638,20 +1502,19 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void ExitTrayOnly()
     {
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart)
         {
-            _logger.Info("Ignoring ExitTrayOnly while T3 Code update is being applied.");
+            _logger.Info("Ignoring ExitTrayOnly while T3 Code update or restart is in progress.");
             return;
         }
 
-        _logger.Info("Exiting tray helper only (restoring hidden T3 Code window if needed).");
+        _logger.Info("Exiting tray helper only.");
         _intentionalExit = true;
         _watchdogTimer.Stop();
         _restartTimer.Stop();
         StopStartupHideSuppression();
-        _closeInterceptor.Enabled = false;
 
-        if (_windowTracker.IsT3Running())
+        if (_windowTracker.IsT3Running() && !T3Locator.IsNativeKeepRunningInTrayEnabled(_config.ResolveT3HomeDir()))
         {
             var mainWindows = _windowTracker.FindMainWindows();
             if (!_windowTracker.HasAnyVisibleMainWindow(mainWindows))
@@ -1663,36 +1526,29 @@ public sealed class TrayApplicationContext : ApplicationContext
         CleanupAndExit();
     }
 
-    private void QuitT3AndTray()
+    private async void QuitT3AndTray()
     {
-        if (_applyingUpdate)
+        if (_applyingUpdate || _intentionalRestart || _intentionalExit)
         {
-            _logger.Info("Ignoring QuitT3AndTray while T3 Code update is being applied.");
+            _logger.Info("Ignoring QuitT3AndTray while T3 Code update, restart, or exit is in progress.");
             return;
         }
 
         _logger.Info("Full shutdown requested (T3 Code + Tray).");
-        _recovery.ClearSnapshot();
         _intentionalExit = true;
         _watchdogTimer.Stop();
         _restartTimer.Stop();
         StopStartupHideSuppression();
-        _closeInterceptor.Enabled = false;
+        DisposeTrackedMainProcess();
 
-        if (_windowTracker.IsT3Running())
+        try
         {
-            _windowTracker.RequestGracefulClose();
-            Task.Run(async () =>
+            if (_windowTracker.IsT3Running())
             {
-                var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-                while (_windowTracker.IsT3Running() && DateTimeOffset.UtcNow < deadline)
-                {
-                    await Task.Delay(200);
-                }
-                _uiContext.Post(_ => CleanupAndExit(), null);
-            });
+                await CloseT3ForManagedActionAsync(TimeSpan.FromSeconds(5));
+            }
         }
-        else
+        finally
         {
             CleanupAndExit();
         }
@@ -1712,7 +1568,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         _cleanedUp = true;
 
-        SystemEvents.SessionEnding -= OnSessionEnding;
+        SystemEvents.SessionEnded -= OnSessionEnded;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _watchdogTimer.Stop();
@@ -1728,7 +1584,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _startupHideTimer.Dispose();
         _showSignalRegistration?.Unregister(null);
         _exitSignalRegistration?.Unregister(null);
-        _closeInterceptor.Dispose();
+        DisposeTrackedMainProcess();
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _nativeMenuHost.Dispose();

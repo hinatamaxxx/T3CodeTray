@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 
 namespace T3CodeTray;
 
@@ -233,6 +234,30 @@ public static class T3Locator
         catch (UnauthorizedAccessException)
         {
             return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads T3 Code's client-settings.json to check whether official native "Keep running in tray" is enabled.
+    /// </summary>
+    public static bool IsNativeKeepRunningInTrayEnabled(string t3HomeDir)
+    {
+        try
+        {
+            var path = Path.Combine(t3HomeDir, "userdata", "client-settings.json");
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(fs);
+            return doc.RootElement.TryGetProperty("keepRunningInTray", out var prop) &&
+                   prop.ValueKind == JsonValueKind.True;
         }
         catch
         {

@@ -41,10 +41,6 @@ public static class Strings
 
     public static string T(string ja, string en) => IsJapanese ? ja : en;
 
-    public static string AgentResumePrompt => T(
-        "T3 Code の再起動により前回の処理が中断されました。直前の作業状況（サブエージェントや変更ファイルを含む）を確認し、続きから自動で再開してください。",
-        "Your previous run was interrupted by a T3 Code restart. Please check your recent progress (including any subagents and modified files) and resume from where you left off.");
-
     public static string UninstallConfirmTitle => T(
         "T3 Code Tray のアンインストール",
         "Uninstall T3 Code Tray");

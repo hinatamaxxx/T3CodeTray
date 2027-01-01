@@ -962,10 +962,11 @@ public sealed class T3UpdateManager
 
     internal static IReadOnlyList<string> BuildInstallerArguments() => ["--updated", "/S"];
 
-    /// <summary>Re-verifies and runs the NSIS installer silently. Returns (success, message).</summary>
-    public async Task<(bool Success, string Message)> RunInstallerAsync(ReadyUpdate update, CancellationToken ct = default)
+    /// <summary>
+    /// Freshly verifies SHA-512 and Windows Authenticode signature before closing T3 Code or running the installer.
+    /// </summary>
+    public (bool Valid, string? Error) VerifyInstallerIntegrity(ReadyUpdate update)
     {
-        // Fresh (uncached) verification right before execution.
         bool hashOk;
         try
         {
@@ -983,7 +984,6 @@ public sealed class T3UpdateManager
                 "Installer SHA-512 verification failed"));
         }
 
-        // Verify valid Windows Authenticode signature & trusted publisher before silent execution.
         var allowedPublishers = GetAllowedPublisherNames();
         var (sigOk, sigError) = VerifyAuthenticodeSignature(update.InstallerPath, allowedPublishers);
         if (!sigOk)
@@ -992,6 +992,18 @@ public sealed class T3UpdateManager
             return (false, Strings.T(
                 $"インストーラーの署名検証に失敗しました: {sigError}",
                 $"Installer signature verification failed: {sigError}"));
+        }
+
+        return (true, null);
+    }
+
+    /// <summary>Re-verifies and runs the NSIS installer silently. Returns (success, message).</summary>
+    public async Task<(bool Success, string Message)> RunInstallerAsync(ReadyUpdate update, CancellationToken ct = default)
+    {
+        var (valid, verifyError) = VerifyInstallerIntegrity(update);
+        if (!valid)
+        {
+            return (false, verifyError ?? "Installer verification failed");
         }
 
         var psi = new ProcessStartInfo

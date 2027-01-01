@@ -36,7 +36,6 @@ RunTest("AppConfig round-trip save/load and clamping", () =>
         var cfg = new AppConfig
         {
             StartInTray = false,
-            CloseToTray = true,
             AutoRestartOnCrash = false,
             StartupHideTimeoutMs = 999999,
             CrashLoopMaxRestarts = 0,
@@ -46,7 +45,6 @@ RunTest("AppConfig round-trip save/load and clamping", () =>
 
         var loaded = AppConfig.Load(path);
         Assert(loaded.StartInTray == false, "StartInTray mismatch");
-        Assert(loaded.CloseToTray == true, "CloseToTray mismatch");
         Assert(loaded.AutoRestartOnCrash == false, "AutoRestartOnCrash mismatch");
         Assert(loaded.StartupHideTimeoutMs == 60000, "StartupHideTimeoutMs should clamp to 60000");
         Assert(loaded.CrashLoopMaxRestarts == 1, "CrashLoopMaxRestarts should clamp to 1");
@@ -54,7 +52,7 @@ RunTest("AppConfig round-trip save/load and clamping", () =>
 
         File.WriteAllText(path, "{ broken json");
         var fallback = AppConfig.Load(path);
-        Assert(fallback.StartInTray && fallback.CloseToTray && fallback.AutoRestartOnCrash, "Corrupt JSON should return defaults");
+        Assert(fallback.StartInTray && fallback.AutoRestartOnCrash, "Corrupt JSON should return defaults");
     }
     finally
     {
@@ -132,31 +130,75 @@ RunTest("T3Locator detects actual installed T3 Code on this machine (when instal
     Assert(File.Exists(found), $"Detected T3 Code path should exist: {found}");
 });
 
-RunTest("MakeScreenPointLParam handles positive and negative multi-monitor coordinates", () =>
+RunTest("T3Locator reads official client-settings.json keepRunningInTray flag safely", () =>
 {
-    var pos = NativeMethods.MakeScreenPointLParam(1900, 20);
-    int posVal = pos.ToInt32();
-    short px = unchecked((short)(posVal & 0xFFFF));
-    short py = unchecked((short)((posVal >> 16) & 0xFFFF));
-    Assert(px == 1900 && py == 20, $"Positive coord unpack mismatch: ({px},{py})");
+    var dir = NewTempDir("T3ClientSettings");
+    try
+    {
+        Assert(!T3Locator.IsNativeKeepRunningInTrayEnabled(dir), "missing file -> false");
+        var ud = Path.Combine(dir, "userdata");
+        Directory.CreateDirectory(ud);
+        var path = Path.Combine(ud, "client-settings.json");
 
-    var neg = NativeMethods.MakeScreenPointLParam(-120, -10);
-    int negVal = neg.ToInt32();
-    short nx = unchecked((short)(negVal & 0xFFFF));
-    short ny = unchecked((short)((negVal >> 16) & 0xFFFF));
-    Assert(nx == -120 && ny == -10, $"Negative coord unpack mismatch: ({nx},{ny})");
+        File.WriteAllText(path, "{\"keepRunningInTray\":false}");
+        Assert(!T3Locator.IsNativeKeepRunningInTrayEnabled(dir), "false -> false");
+
+        File.WriteAllText(path, "{\"keepRunningInTray\":true}");
+        Assert(T3Locator.IsNativeKeepRunningInTrayEnabled(dir), "true -> true");
+
+        File.WriteAllText(path, "{ broken json");
+        Assert(!T3Locator.IsNativeKeepRunningInTrayEnabled(dir), "corrupt json -> false");
+    }
+    finally
+    {
+        TryDeleteDir(dir);
+    }
 });
 
-RunTest("CloseInterceptor top-right candidate zone respects DPI scaling", () =>
+RunTest("TrayApplicationContext clean exit vs crash classification (including live process exit code tracking)", () =>
 {
-    // 100% DPI (96), window 100..1100 x 100..800
-    Assert(CloseInterceptor.IsInTopRightCloseCandidateZone(1080, 120, 100, 100, 1100, 800, 96), "Top-right X should be inside candidate zone");
-    Assert(!CloseInterceptor.IsInTopRightCloseCandidateZone(500, 400, 100, 100, 1100, 800, 96), "Center click must be outside candidate zone");
-    Assert(!CloseInterceptor.IsInTopRightCloseCandidateZone(1080, 300, 100, 100, 1100, 800, 96), "Lower right must be outside candidate zone");
+    Assert(!TrayApplicationContext.ShouldAutoRestartAfterExit(0), "exit code 0 (clean user quit) must NOT auto-restart");
+    Assert(TrayApplicationContext.ShouldAutoRestartAfterExit(1), "exit code 1 should auto-restart");
+    Assert(TrayApplicationContext.ShouldAutoRestartAfterExit(unchecked((int)0xC0000005)), "access violation crash should auto-restart");
+    Assert(TrayApplicationContext.ShouldAutoRestartAfterExit(null), "unknown exit code should auto-restart");
 
-    // 200% DPI (192), candidate height scales to 160px
-    Assert(CloseInterceptor.IsInTopRightCloseCandidateZone(1050, 210, 100, 100, 1100, 800, 192), "200% DPI close button should be inside scaled zone");
-    Assert(!CloseInterceptor.IsInTopRightCloseCandidateZone(1050, 210, 100, 100, 1100, 800, 96), "100% DPI should reject y=+110");
+    // Live regression test for OpenTrackedProcess eager SafeHandle acquisition:
+    // without touching SafeHandle while the process is alive, Process.GetProcessById().ExitCode throws after exit.
+    int? TrackAndReadExitCode(int expectedCode)
+    {
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/c \"set /p _= & exit /b {expectedCode}\"",
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        }) ?? throw new InvalidOperationException("Failed to start dummy child process");
+
+        try
+        {
+            using var tracked = WindowTracker.OpenTrackedProcess((uint)child.Id);
+            Assert(tracked is not null, "OpenTrackedProcess must acquire handle for live process");
+            child.StandardInput.WriteLine("go");
+            child.StandardInput.Close();
+            Assert(child.WaitForExit(5000), "Dummy child process did not exit in time");
+            return WindowTracker.TryReadExitedProcessCode(tracked, waitMs: 1000);
+        }
+        finally
+        {
+            try { if (!child.HasExited) child.Kill(); } catch { /* ignore */ }
+        }
+    }
+
+    var cleanCode = TrackAndReadExitCode(0);
+    Assert(cleanCode == 0 && !TrayApplicationContext.ShouldAutoRestartAfterExit(cleanCode),
+        $"Expected tracked clean exit code 0, got {cleanCode?.ToString() ?? "null"}");
+
+    var crashCode = TrackAndReadExitCode(7);
+    Assert(crashCode == 7 && TrayApplicationContext.ShouldAutoRestartAfterExit(crashCode),
+        $"Expected tracked crash exit code 7, got {crashCode?.ToString() ?? "null"}");
 });
 
 RunTest("AppUninstaller self-cleanup command properly quotes paths with spaces", () =>
@@ -183,20 +225,19 @@ void TryDeleteDir(string dir)
     try { Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
 }
 
-RunTest("AppConfig new fields: defaults, clamping, backward compatibility", () =>
+RunTest("AppConfig new fields: defaults, clamping, legacy v1.x backward compatibility", () =>
 {
     var dir = NewTempDir("T3CfgNew");
     try
     {
         var path = Path.Combine(dir, "config.json");
-        // Old config.json written by the previous version (no new fields).
-        File.WriteAllText(path, "{ \"StartInTray\": false, \"CloseToTray\": true, \"AutoRestartOnCrash\": true }");
+        // Legacy v1.x config.json with removed CloseToTray, AI CLI, and AutoResumeInterruptedAgents fields must load cleanly.
+        File.WriteAllText(path, "{ \"StartInTray\": false, \"CloseToTray\": true, \"AutoRestartOnCrash\": true, \"AutoUpdateAiClis\": true, \"AiCliTargets\": [\"claude\"], \"AutoResumeInterruptedAgents\": true }");
         var old = AppConfig.Load(path);
         Assert(!old.StartInTray, "Old field should load");
-        Assert(old.AutoUpdateT3Code && old.AutoResumeInterruptedAgents && old.AutoUpdateAiClis, "New toggles default to true");
-        Assert(old.T3UpdateCheckIntervalMinutes == 60 && old.IdleGraceSecondsBeforeUpdate == 30 && old.AiCliUpdateIntervalHours == 6, "New numeric defaults");
+        Assert(old.AutoUpdateT3Code, "AutoUpdateT3Code defaults to true");
+        Assert(old.T3UpdateCheckIntervalMinutes == 60 && old.IdleGraceSecondsBeforeUpdate == 30, "Numeric defaults");
         Assert(old.ForegroundUserIdleSeconds == 180 && old.RecentFocusGraceSeconds == 60, "User activity guard defaults");
-        Assert(old.AiCliTargets.SequenceEqual(new[] { "claude", "codex", "agy", "grok" }), $"Default targets: {string.Join(",", old.AiCliTargets)}");
         Assert(old.CustomT3HomeDir is null, "CustomT3HomeDir default null");
         Assert(old.ResolveT3HomeDir().EndsWith(".t3", StringComparison.OrdinalIgnoreCase), "Default T3 home ends with .t3");
 
@@ -207,9 +248,8 @@ RunTest("AppConfig new fields: defaults, clamping, backward compatibility", () =
             IdleGraceSecondsBeforeUpdate = 9999,
             ForegroundUserIdleSeconds = 5,
             RecentFocusGraceSeconds = 9999,
-            AiCliUpdateIntervalHours = 0,
-            AiCliTargets = ["claude", " Claude ", "", "grok"],
-            CustomT3HomeDir = "  "
+            CustomT3HomeDir = "  ",
+            Language = " EN "
         };
         cfg.Save(path);
         var loaded = AppConfig.Load(path);
@@ -218,22 +258,17 @@ RunTest("AppConfig new fields: defaults, clamping, backward compatibility", () =
         Assert(loaded.IdleGraceSecondsBeforeUpdate == 600, "Grace clamps to 600");
         Assert(loaded.ForegroundUserIdleSeconds == 30, "ForegroundUserIdleSeconds clamps to 30");
         Assert(loaded.RecentFocusGraceSeconds == 600, "RecentFocusGraceSeconds clamps to 600");
-        Assert(loaded.AiCliUpdateIntervalHours == 1, "AI CLI interval clamps to 1");
-        Assert(loaded.AiCliTargets.SequenceEqual(new[] { "claude", "grok" }), $"Targets normalized: {string.Join(",", loaded.AiCliTargets)}");
         Assert(loaded.CustomT3HomeDir is null, "Whitespace home normalizes to null");
+        Assert(loaded.Language == "en", "Language normalized");
 
-        File.WriteAllText(path, "{ \"AiCliTargets\": [\"codex\"], \"T3UpdateCheckIntervalMinutes\": 5000, \"CustomT3HomeDir\": \"D:\\\\t3\" }");
+        File.WriteAllText(path, "{ \"T3UpdateCheckIntervalMinutes\": 5000, \"CustomT3HomeDir\": \"D:\\\\t3\" }");
         var custom = AppConfig.Load(path);
-        Assert(custom.AiCliTargets.SequenceEqual(new[] { "codex" }), "JSON targets replace defaults");
         Assert(custom.T3UpdateCheckIntervalMinutes == 1440, "Interval clamps to 1440");
         Assert(custom.ResolveT3HomeDir() == @"D:\t3", "Custom home resolves");
 
         // Legacy IdleGraceSecondsBeforeUpdate=15 upgrades to minimum safe 30s.
         File.WriteAllText(path, "{ \"IdleGraceSecondsBeforeUpdate\": 15 }");
         Assert(AppConfig.Load(path).IdleGraceSecondsBeforeUpdate == 30, "Legacy 15s grace clamps to 30s");
-
-        File.WriteAllText(path, "{ \"AiCliTargets\": null }");
-        Assert(AppConfig.Load(path).AiCliTargets.Count == 0, "Null targets normalize to empty list");
     }
     finally
     {
@@ -656,43 +691,6 @@ RunTest("ActiveWorkMonitor read-only snapshot maps subagent threads to top-level
     }
 });
 
-RunTest("ActiveWorkMonitor.GetInterruptedThreadsSince only returns interrupted, non-running threads", () =>
-{
-    var dir = NewTempDir("T3Interrupted");
-    try
-    {
-        var db = Path.Combine(dir, "statev2.sqlite");
-        CreateTestStateDb(db);
-        // top-a: child + grandchild interrupted by the restart (parent run had completed earlier).
-        ExecSql(db, "UPDATE orchestration_v2_projection_runs SET status='interrupted', completed_at='2026-12-05T01:00:00Z' WHERE run_id IN ('r2','r3');" +
-                    "UPDATE orchestration_v2_projection_subagents SET status='interrupted', completed_at='2026-12-05T01:00:00Z' WHERE subagent_id IN ('s1','s2');");
-        // top-b keeps running (T3 Code resumed it itself) -> skip.
-        // top-c: own failed run.
-        ExecSql(db, "INSERT INTO orchestration_v2_projection_runs VALUES ('r9','top-c',1,'failed','2026-12-05T00:50:00Z','2026-12-05T01:00:00Z','{}');" +
-                    "UPDATE orchestration_v2_projection_runs SET status='completed', completed_at='2026-12-05T00:40:00Z' WHERE run_id='r8';");
-        // top-old: interrupted long before the snapshot -> skip.
-        ExecSql(db, "INSERT INTO orchestration_v2_projection_threads VALUES ('top-old','p','Old',NULL,'{}');" +
-                    "INSERT INTO orchestration_v2_projection_runs VALUES ('r10','top-old',1,'interrupted','2026-11-01T00:00:00Z','2026-11-01T00:10:00Z','{}');");
-
-        var monitor = new ActiveWorkMonitor(db);
-        var since = DateTimeOffset.Parse("2026-12-05T00:30:00Z");
-        var result = monitor.GetInterruptedThreadsSince(new[] { "top-a", "top-b", "top-c", "top-done", "top-old", "top-deleted", "unknown" }, since);
-        Assert(result is not null, "query should succeed");
-        var sorted = result!.OrderBy(x => x).ToList();
-        Assert(sorted.SequenceEqual(new[] { "top-a", "top-c" }), $"Interrupted: {string.Join(",", sorted)}");
-
-        var all = monitor.GetInterruptedThreadsSince(new[] { "top-old" });
-        Assert(all is not null && all.Count == 1, "without since, old interrupted thread qualifies");
-
-        Assert(new ActiveWorkMonitor(Path.Combine(dir, "nope.sqlite")).GetInterruptedThreadsSince(new[] { "x" }) is null, "missing DB -> null");
-        Assert(monitor.GetInterruptedThreadsSince(Array.Empty<string>())!.Count == 0, "no candidates -> empty");
-    }
-    finally
-    {
-        TryDeleteDir(dir);
-    }
-});
-
 RunTest("ActiveWorkMonitor fail-safe terminal denylist and extended v2 active tables", () =>
 {
     var dir = NewTempDir("T3ActiveExt");
@@ -804,163 +802,6 @@ RunTest("ActiveWorkMonitor reads the live statev2.sqlite read-only (smoke test)"
     Console.WriteLine($"    live: runs={snap.ActiveRunCount} subagents={snap.ActiveSubagentCount} turns={snap.ActiveTurnCount} workflows={snap.ActiveWorkflowCount} topLevel={snap.ActiveTopLevelThreadIds.Count}");
 });
 
-RunTest("AgentRecoveryManager snapshot save/load/expiration and change throttling", () =>
-{
-    var dir = NewTempDir("T3Recovery");
-    try
-    {
-        var snapPath = Path.Combine(dir, "recovery-snapshot.json");
-        var monitor = new ActiveWorkMonitor(Path.Combine(dir, "statev2.sqlite"));
-        var mgr = new AgentRecoveryManager(dir, monitor, null, snapPath, TimeSpan.FromMinutes(30));
-        var t0 = DateTimeOffset.UtcNow;
-
-        Assert(mgr.CurrentSnapshot is null && mgr.LoadSnapshot(t0) is null, "starts empty");
-
-        var busy = new ActiveWorkSnapshot(true, 2, 1, 1, 0, new[] { "top-b", "top-a" });
-        Assert(mgr.ObserveActiveWork(busy, t0), "first observation writes");
-        var loaded = mgr.LoadSnapshot(t0.AddMinutes(1));
-        Assert(loaded is not null && loaded.ThreadIds.SequenceEqual(new[] { "top-a", "top-b" }), "snapshot persisted (sorted)");
-
-        Assert(!mgr.ObserveActiveWork(new ActiveWorkSnapshot(true, 2, 1, 1, 0, new[] { "top-a", "top-b" }), t0.AddSeconds(10)), "same set -> no write");
-        Assert(mgr.ObserveActiveWork(new ActiveWorkSnapshot(true, 1, 0, 1, 0, new[] { "top-a" }), t0.AddSeconds(20)), "changed set -> write");
-        Assert(!mgr.ObserveActiveWork(ActiveWorkSnapshot.Unknown("busy"), t0.AddSeconds(30)), "failed query must not clear");
-        Assert(File.Exists(snapPath), "snapshot still present after failed query");
-
-        Assert(mgr.LoadSnapshot(t0.AddMinutes(31)) is null, "expired after 30 minutes");
-        Assert(mgr.LoadSnapshot(t0.AddMinutes(29)) is not null, "valid within 30 minutes");
-
-        var mgr2 = new AgentRecoveryManager(dir, monitor, null, snapPath);
-        Assert(mgr2.CurrentSnapshot is not null && mgr2.CurrentSnapshot.ThreadIds.Single() == "top-a", "fresh instance loads snapshot");
-
-        Assert(mgr.ObserveActiveWork(new ActiveWorkSnapshot(true, 0, 0, 0, 0, Array.Empty<string>()), t0.AddSeconds(40)), "idle clears");
-        Assert(!File.Exists(snapPath) && mgr.CurrentSnapshot is null, "snapshot removed when idle");
-
-        mgr.SaveSnapshot(new[] { "x", "x", "y" }, t0, "forced-update");
-        Assert(mgr.CurrentSnapshot!.ThreadIds.SequenceEqual(new[] { "x", "y" }) && mgr.CurrentSnapshot.Reason == "forced-update", "manual save dedupes");
-
-        File.WriteAllText(snapPath, "{\"SavedAt\":\"2026-01-01T00:00:00+00:00\",\"ThreadIds\":[\"old\"]}");
-        Assert(new AgentRecoveryManager(dir, monitor, null, snapPath).CurrentSnapshot is null, "stale snapshot ignored");
-        File.WriteAllText(snapPath, "{ corrupt");
-        Assert(new AgentRecoveryManager(dir, monitor, null, snapPath).CurrentSnapshot is null, "corrupt snapshot ignored");
-
-        var args = AgentRecoveryManager.BuildResumeArguments("thread-1");
-        Assert(args.Count == 4 && args[0] == "thread" && args[1] == "send" && args[2] == "thread-1" && args[3] == AgentRecoveryManager.ResumeMessage, "t3 thread send arguments");
-
-        var runtime = Path.Combine(dir, "server-runtime.json");
-        File.WriteAllText(runtime, "{\"version\":1,\"pid\":14792,\"host\":\"127.0.0.1\",\"port\":3773}");
-        var info = AgentRecoveryManager.TryReadServerRuntime(runtime);
-        Assert(info is not null && info.Value.Pid == 14792 && info.Value.Port == 3773 && info.Value.Host == "127.0.0.1", "server-runtime.json parse");
-        File.WriteAllText(runtime, "{\"version\":1,\"pid\":14792,\"host\":\"0.0.0.0\",\"port\":3773}");
-        Assert(AgentRecoveryManager.TryReadServerRuntime(runtime)!.Value.Host == "127.0.0.1", "LAN bind 0.0.0.0 normalizes to 127.0.0.1");
-        Assert(AgentRecoveryManager.NormalizeConnectHost("::") == "127.0.0.1" && AgentRecoveryManager.NormalizeConnectHost("") == "127.0.0.1", "IPv6 wildcard / empty normalizes to 127.0.0.1");
-        Assert(AgentRecoveryManager.TryReadServerRuntime(Path.Combine(dir, "none.json")) is null, "missing runtime -> null");
-
-        Assert(AgentRecoveryManager.ResolveT3Cli(dir) is null, "no t3.cmd in temp home");
-        Directory.CreateDirectory(Path.Combine(dir, "bin"));
-        File.WriteAllText(Path.Combine(dir, "bin", "t3.cmd"), "@echo off");
-        Assert(AgentRecoveryManager.ResolveT3Cli(dir) == Path.Combine(dir, "bin", "t3.cmd"), "t3.cmd resolved from home\\bin");
-    }
-    finally
-    {
-        TryDeleteDir(dir);
-    }
-});
-
-RunTest("AgentRecoveryManager recovery with no snapshot is a no-op", () =>
-{
-    var dir = NewTempDir("T3RecoveryNoop");
-    try
-    {
-        var mgr = new AgentRecoveryManager(dir, new ActiveWorkMonitor(Path.Combine(dir, "db.sqlite")), null, Path.Combine(dir, "snap.json"));
-        var result = mgr.RecoverAfterRestartAsync(forcedRestart: true).GetAwaiter().GetResult();
-        Assert(result.Candidates == 0 && result.Resumed == 0, "no snapshot -> nothing resumed");
-    }
-    finally
-    {
-        TryDeleteDir(dir);
-    }
-});
-
-RunTest("AiCliUpdateManager version detection, target specs (incl. grok) and PATH resolution", () =>
-{
-    Assert(AiCliUpdateManager.NormalizeVersionOutput("grok 1.0.92 (b06756fd6256)\n") == "1.0.92", "grok version");
-    Assert(AiCliUpdateManager.NormalizeVersionOutput("2.1.3 (Claude Code)") == "2.1.3", "claude version");
-    Assert(AiCliUpdateManager.NormalizeVersionOutput("codex-cli 0.65.0-alpha.2") == "0.65.0-alpha.2", "codex version");
-    Assert(AiCliUpdateManager.NormalizeVersionOutput("\n\n") is null, "empty -> null");
-    Assert(AiCliUpdateManager.HasVersionChanged("1.0.92", "1.0.100"), "changed");
-    Assert(!AiCliUpdateManager.HasVersionChanged("1.0.92", "1.0.92"), "unchanged");
-    Assert(!AiCliUpdateManager.HasVersionChanged(null, "1.0.92") && !AiCliUpdateManager.HasVersionChanged("1.0.92", null), "unknown is not a change");
-
-    foreach (var name in new[] { "claude", "codex", "agy", "grok" })
-    {
-        var spec = AiCliUpdateManager.GetTargetSpec(name);
-        Assert(spec.UpdateArgs.SequenceEqual(new[] { "update" }) && spec.VersionArgs.SequenceEqual(new[] { "--version" }), $"{name} spec");
-    }
-    Assert(AiCliUpdateManager.GetTargetSpec("grok").WingetFallbackId == "xAI.GrokBuild", "grok winget fallback");
-    Assert(AiCliUpdateManager.GetTargetSpec("claude").WingetFallbackId is null, "claude no fixed fallback");
-    Assert(AiCliUpdateManager.BuildWingetUpgradeArguments("xAI.GrokBuild").SequenceEqual(
-        new[] { "upgrade", "--id", "xAI.GrokBuild", "--silent", "--accept-package-agreements", "--accept-source-agreements" }), "winget args");
-    Assert(AiCliUpdateManager.TryGetWingetPackageId(@"C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\xAI.GrokBuild_Microsoft.Winget.Source_8wekyb3d8bbwe\grok.exe") == "xAI.GrokBuild", "winget id from path");
-    Assert(AiCliUpdateManager.TryGetWingetPackageId(@"C:\Users\u\AppData\Local\agy\bin\agy.exe") is null, "non-winget path");
-
-    var dir = NewTempDir("T3AiCliPath");
-    try
-    {
-        var a = Path.Combine(dir, "a");
-        var b = Path.Combine(dir, "b");
-        Directory.CreateDirectory(a);
-        Directory.CreateDirectory(b);
-        File.WriteAllText(Path.Combine(a, "grok.cmd"), "@echo off");
-        File.WriteAllText(Path.Combine(b, "grok.exe"), "");
-        File.WriteAllText(Path.Combine(b, "codex.ps1"), "");
-        var path = $"{Path.Combine(dir, "missing")};{a};{b}";
-        Assert(AiCliUpdateManager.ResolveOnPath("grok", path, ".EXE;.CMD") == Path.Combine(a, "grok.cmd"), "first PATH dir wins");
-        Assert(AiCliUpdateManager.ResolveOnPath("codex", path, ".EXE;.CMD;.PS1") is null, ".ps1 is never executed");
-        Assert(AiCliUpdateManager.ResolveOnPath("nothere", path, ".EXE") is null, "missing -> null");
-    }
-    finally
-    {
-        TryDeleteDir(dir);
-    }
-});
-
-RunTest("AiCliUpdateManager defers while busy, skips missing CLIs and tracks state", () =>
-{
-    var dir = NewTempDir("T3AiCliRun");
-    try
-    {
-        var statePath = Path.Combine(dir, "ai-cli-update-state.json");
-        var cfg = new AppConfig { AiCliTargets = ["t3tray-test-cli-that-does-not-exist"] };
-        bool idle = false;
-        var mgr = new AiCliUpdateManager(cfg, () => idle, null, statePath);
-
-        var busy = mgr.RunUpdateCheckAsync(force: true).GetAwaiter().GetResult();
-        Assert(!busy.Ran && busy.SkipReason == "busy", "busy -> deferred");
-        Assert(!File.Exists(statePath), "no state written while deferred");
-
-        idle = true;
-        var run = mgr.RunUpdateCheckAsync(force: false).GetAwaiter().GetResult();
-        Assert(run.Ran && run.Results.Count == 1 && !run.Results[0].Installed && !run.Results[0].Attempted, "missing CLI skipped cleanly");
-        Assert(File.Exists(statePath) && mgr.LoadState().LastCheckedAt > DateTimeOffset.UtcNow.AddMinutes(-1), "state stamped");
-
-        var notDue = mgr.RunUpdateCheckAsync(force: false).GetAwaiter().GetResult();
-        Assert(!notDue.Ran && notDue.SkipReason == "not due", "interval respected across runs");
-
-        cfg.AutoUpdateAiClis = false;
-        Assert(mgr.RunUpdateCheckAsync(force: false).GetAwaiter().GetResult().SkipReason == "disabled", "disabled");
-
-        var now = DateTimeOffset.UtcNow;
-        Assert(AiCliUpdateManager.IsDue(new AiCliUpdateState(), now, TimeSpan.FromHours(6)), "never checked -> due");
-        Assert(!AiCliUpdateManager.IsDue(new AiCliUpdateState { LastCheckedAt = now.AddHours(-1) }, now, TimeSpan.FromHours(6)), "1h ago -> not due");
-        Assert(AiCliUpdateManager.IsDue(new AiCliUpdateState { LastCheckedAt = now.AddHours(-7) }, now, TimeSpan.FromHours(6)), "7h ago -> due");
-        Assert(AiCliUpdateManager.IsDue(new AiCliUpdateState { LastCheckedAt = now.AddDays(2) }, now, TimeSpan.FromHours(6)), "clock skew -> due");
-    }
-    finally
-    {
-        TryDeleteDir(dir);
-    }
-});
-
 RunTest("Strings localization auto-detects OS UI culture and honors AppConfig.Language override", () =>
 {
     var ja = new System.Globalization.CultureInfo("ja-JP");
@@ -978,23 +819,13 @@ RunTest("Strings localization auto-detects OS UI culture and honors AppConfig.La
     {
         Strings.SetLanguage("en");
         Assert(Strings.T("日本語", "English") == "English", "English string selected");
-        Assert(AgentRecoveryManager.ResumeMessage.Contains("resume", StringComparison.OrdinalIgnoreCase), "English resume prompt");
 
         Strings.SetLanguage("ja");
         Assert(Strings.T("日本語", "English") == "日本語", "Japanese string selected");
-        Assert(AgentRecoveryManager.ResumeMessage.Contains("再開"), "Japanese resume prompt");
     }
     finally
     {
         Strings.SetLanguage(null);
-    }
-});
-
-RunTest("Installed AI CLIs resolve on PATH (informational)", () =>
-{
-    foreach (var name in new AppConfig().AiCliTargets)
-    {
-        Console.WriteLine($"    {name}: {AiCliUpdateManager.ResolveOnPath(name) ?? "(not installed)"}");
     }
 });
 
